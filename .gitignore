@@ -1,0 +1,35 @@
+# Secrets & vault data — never commit
+.env
+*.env
+*.session
+secrets.enc
+vault.json
+*.sha256
+device-token.txt
+device_token*
+app-token*
+login-*.txt
+recovery*.txt
+*.key
+*.pem
+
+# Local data / state
+.test/
+data/
+*.db
+*.sqlite*
+manifest*.json
+*.bin
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

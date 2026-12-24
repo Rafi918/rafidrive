@@ -1,0 +1,3 @@
+telethon
+cryptography
+argon2-cffi
