@@ -16,6 +16,8 @@
 [تطبيق iOS](https://github.com/Rafi918/rafidrive-ios) ·
 [أدوات الأمن](https://github.com/Rafi918/rafi-cyber-tools)
 
+**العربية** · [English](README.en.md)
+
 </div>
 
 > [!WARNING]
@@ -125,7 +127,35 @@ python3 rafidrive.py status                      # حالة الخزنة
 
 ```bash
 python3 test_rafidrive.py
+python3 test_app_upload.py
+python3 test_perf_server.py
 ```
+
+## الأداء والمعاينات
+
+- **معاينات حادة عند الرفع**: كل صورة تولّد ثلاث درجات أثناء الرفع
+  (480 للشبكة، 960، و1600 للتفاصيل — أعلى من عرض شاشة الهاتف) بـ
+  Lanczos + تحسين حدة خفيف، فتفتح الصورة حادة فوراً من قرص Kali
+  بينما الأصلي يصل خلفها. الفيديو له ملصق 480/960. الطلب:
+  `GET /api/file/<id>/thumb?w=1600` (وبدون `w` يبقى 480 كما كان).
+  الصور القديمة تولّد درجتها عند أول عرض ثم تُحفظ؛ أو فعّل
+  `RAFIDRIVE_BACKFILL_PREVIEWS=1` مرة واحدة لتوليد الكل بالخلفية
+  بهدوء (ينزّل الأصول من تيليجرام، فلا تتركه يعمل دائماً بلا حاجة).
+- **قائمة الملفات**: `?limit=&offset=` اختياري (بدونه القائمة كاملة
+  كما كانت) مع `total/next_offset`، وETag/304 وgzip وكاش يبطل
+  تلقائياً عند أي تغيير. المحتوى والمصغرات `immutable` مع ETag
+  ببصمة المحتوى، فإعادة الفتح محلية بلا تيليجرام.
+- **بث الفيديو**: نافذة تنزيل محدودة + prefetch للقطع التالية +
+  single-flight (طلبات Range متوازية لقطعة باردة تتشارك تنزيلاً
+  واحداً) + sendfile للشرائح المخزنة.
+- **حذف/استرجاع جماعي**: `POST /api/files/batch` أو
+  `/api/app/files/batch` بجسم `{"action":"delete","ids":[...]}` —
+  طلب واحد ومعاملة واحدة بدل حلقة طلبات.
+- ضبط اختياري بمتغيرات بيئة: `RAFIDRIVE_MANIFEST_DEBOUNCE` (ثوانٍ،
+  افتراضي 8)، `RAFIDRIVE_CACHE_GB` (20)، `RAFIDRIVE_STREAM_WINDOW`
+  (6)، `RAFIDRIVE_PREFETCH_CHUNKS` (2)،
+  `RAFIDRIVE_TG_UP_PARTS`/`RAFIDRIVE_TG_DOWN_PARTS` (32/32 سقف
+  طلبات أجزاء تيليجرام المتوازية)، `RAFIDRIVE_TG_DOC_TTL` (1800).
 
 ## معرض الويب
 
