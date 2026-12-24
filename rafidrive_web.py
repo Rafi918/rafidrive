@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -314,6 +315,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_app_stats()
         if path == "/api/app/upload/status":
             return self.api_app_upload_status(q)
+        if path == "/api/app/files":
+            return self.api_app_files(q)
+        m = re.match(r"^/api/app/file/(\d+)/(thumb|content|download)$", path)
+        if m:
+            return self.api_app_file(int(m.group(1)), m.group(2))
+        if path == "/api/app/trash":
+            return self.api_app_trash()
+        if path == "/api/app/exists":
+            return self.api_app_exists(q)
+        m = re.match(r"^/s/([A-Za-z0-9_-]{20,})$", path)
+        if m:
+            return self.api_share_download(m.group(1))
         if path == "/":
             return self.serve_index(q)
         if path in ("/manifest.webmanifest", "/sw.js", "/icon-180.png",
@@ -353,6 +366,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_app_upload_chunk()
         if path == "/api/app/upload/complete":
             return self.api_app_upload_complete()
+        m = re.match(r"^/api/app/file/(\d+)/(delete|restore)$", path)
+        if m:
+            return self.api_app_delete_restore(int(m.group(1)), m.group(2))
+        if path == "/api/app/share":
+            return self.api_app_share_create()
         if not self.require_auth() or not self.require_csrf():
             return
         if path == "/api/upload/init":
@@ -869,6 +887,136 @@ class Handler(BaseHTTPRequestHandler):
         if self._require_app_token() is None:
             return
         self.api_stats()
+
+    def api_app_files(self, q):
+        # Same payload as /api/files (?filter=all|photos|videos|files&q=),
+        # app-token lane for the in-app gallery.
+        if self._require_app_token() is None:
+            return
+        self.api_files(q)
+
+    def api_app_file(self, file_id: int, what: str):
+        # thumb / content (Range streaming) / download, app-token lane.
+        if self._require_app_token() is None:
+            return
+        self.api_file(file_id, what)
+
+    def api_app_trash(self):
+        # Same payload as /api/trash, app-token lane for the app trash tab.
+        if self._require_app_token() is None:
+            return
+        self.api_trash()
+
+    def api_app_delete_restore(self, file_id: int, action: str):
+        # Tombstone delete / restore, app-token lane (batch = client loop).
+        if self._require_app_token() is None:
+            return
+        self.api_delete_restore(file_id, action)
+
+    def api_app_exists(self, q):
+        # Dedup probe before upload: content hash already in the vault?
+        if self._require_app_token() is None:
+            return
+        digest = (q.get("hash") or [""])[0].lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return self.send_json(400, {"error": "hash"})
+        row = STATE.drive.index.db.execute(
+            "SELECT 1 FROM files WHERE sha256=? AND deleted_at IS NULL "
+            "LIMIT 1", (digest,)).fetchone()
+        self.send_json(200, {"exists": bool(row)})
+
+    # ---------- expiring share links
+    # Token is random, only its SHA256 is stored (shares.json, 0600).
+    # GET /s/<token> downloads that one file until expiry; no other
+    # route opens. Creation needs the app token.
+    def _shares(self) -> dict:
+        path = HOME / "shares.json"
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _save_shares(self, shares: dict):
+        path = HOME / "shares.json"
+        now = time.time()
+        shares = {k: v for k, v in shares.items()
+                  if v.get("expires", 0) > now}
+        path.write_text(json.dumps(shares))
+        os.chmod(path, 0o600)
+
+    def api_app_share_create(self):
+        if self._require_app_token() is None:
+            return
+        data = self._body_json_capped()
+        if data is None:
+            return
+        try:
+            hours = min(24 * 30, max(1, int(data.get("hours") or 24)))
+        except (TypeError, ValueError):
+            return self.send_json(400, {"error": "hours"})
+        folder = str(data.get("folder") or "")
+        entry = {"expires": time.time() + hours * 3600}
+        if folder:
+            rows = STATE.drive.index.db.execute(
+                "SELECT COUNT(*) FROM files WHERE deleted_at IS NULL "
+                "AND path LIKE ?", (folder + "/%",)).fetchone()
+            if not rows or not rows[0]:
+                return self.send_json(404, {"error": "not found"})
+            entry["folder"] = folder
+        else:
+            try:
+                file_id = int(data.get("file_id"))
+            except (TypeError, ValueError):
+                return self.send_json(400, {"error": "file_id/folder"})
+            row = STATE.drive.index.db.execute(
+                "SELECT id FROM files WHERE id=? AND deleted_at IS NULL",
+                (file_id,)).fetchone()
+            if not row:
+                return self.send_json(404, {"error": "not found"})
+            entry["file_id"] = file_id
+        token = secrets.token_urlsafe(32)
+        expires = entry["expires"]
+        with STATE.lock:
+            shares = self._shares()
+            shares[hashlib.sha256(token.encode()).hexdigest()] = entry
+            self._save_shares(shares)
+        self.send_json(200, {"path": f"/s/{token}", "expires": expires})
+
+    def api_share_download(self, token: str):
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        entry = self._shares().get(digest)
+        if not entry or entry.get("expires", 0) <= time.time():
+            return self.send_bytes(404, b"not found", "text/plain")
+        if entry.get("folder"):
+            return self._share_folder_zip(entry["folder"])
+        self.api_file(int(entry["file_id"]), "download")
+
+    def _share_folder_zip(self, folder: str):
+        """Album share: build a zip of the folder (decrypted on Kali)
+        and stream it. Capped at 2 GiB total to bound disk/CPU."""
+        rows = STATE.drive.index.db.execute(
+            "SELECT * FROM files WHERE deleted_at IS NULL AND path LIKE ? "
+            "ORDER BY path", (folder + "/%",)).fetchall()
+        total = sum(r["size"] for r in rows)
+        if not rows or total > 2 * 1024**3:
+            return self.send_bytes(404, b"not found", "text/plain")
+        tmp = STAGING / f"share-{secrets.token_hex(8)}.zip"
+        try:
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as zf:
+                for r in rows:
+                    chunks = STATE.drive.index.db.execute(
+                        "SELECT * FROM chunks WHERE file_id=? ORDER BY idx",
+                        (r["id"],)).fetchall()
+                    with zf.open(r["path"], "w", force_zip64=True) as out:
+                        for c in chunks:
+                            out.write(STATE.chunk_plain(c["plain_sha"]))
+            data = tmp.read_bytes()
+        finally:
+            tmp.unlink(missing_ok=True)
+        name = urllib.parse.quote(Path(folder).name + ".zip")
+        self.send_bytes(200, data, "application/zip", {
+            "Content-Disposition": f"attachment; filename*=UTF-8''{name}",
+            "Cache-Control": "private, no-store"})
 
     def api_app_upload_init(self):
         if self._require_app_token() is None:
