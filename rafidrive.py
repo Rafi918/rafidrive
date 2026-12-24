@@ -406,6 +406,7 @@ class TelegramBackend:
         from telethon.errors import FloodWaitError
         from telethon.tl.functions.upload import SaveBigFilePartRequest
         from telethon.tl.types import InputFileBig
+        blob = bytes(blob)  # bytearray slices break TL serialization
         part_size = 512 * 1024
         parts = [blob[i:i + part_size]
                  for i in range(0, len(blob), part_size)] or [b""]
@@ -523,10 +524,13 @@ class TelegramBackend:
         return None
 
     def upload(self, blob: bytes, name: str) -> int:
-        return self._run(self._upload(blob, name))
+        # Telethon's TL layer rejects bytearray ("bytes or str
+        # expected"); _download returns bytearray, so a
+        # download->upload path (mirror copy) must coerce here.
+        return self._run(self._upload(bytes(blob), name))
 
     def download(self, msg_id: int) -> bytes:
-        return self._run(self._download(msg_id))
+        return bytes(self._run(self._download(msg_id)))
 
     def delete(self, msg_id: int) -> None:
         return self._run(self._delete(msg_id))
@@ -535,7 +539,8 @@ class TelegramBackend:
         return self._run(self._set_manifest(blob))
 
     def latest_manifest_blob(self) -> bytes | None:
-        return self._run(self._latest_manifest_blob())
+        blob = self._run(self._latest_manifest_blob())
+        return bytes(blob) if blob is not None else None
 
 
 # ---------------------------------------------------------------- drive
@@ -632,7 +637,9 @@ class Drive:
                 (plain_sha,)).fetchone()
         if not row:
             raise ValueError("قطعة مفقودة من الأساسي")
-        blob = self.backend.download(row["msg_id"])
+        # TelegramBackend._download yields bytearray; Telethon upload
+        # rejects it. Coerce so any backend pair is safe.
+        blob = bytes(self.backend.download(row["msg_id"]))
         decrypt_chunk(self.vault.master, blob, plain_sha)  # sanity
         msg_id = mirror_backend.upload(
             blob, secrets.token_hex(16) + ".bin")

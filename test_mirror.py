@@ -86,6 +86,33 @@ def main():
         assert drive.mirror_status()["files_total"] == 2
         drive.rm("b.bin")
         assert drive.mirror_status()["files_total"] == 1
+
+        # regression 2026-12-24: live mirror died with "bytes or str
+        # expected, not bytearray" — Telegram _download returns
+        # bytearray and Telethon upload rejects it. Simulate both.
+        class StrictBackend:
+            def __init__(self, inner): self.inner = inner
+            def download(self, msg_id):
+                return bytearray(self.inner.download(msg_id))
+            def upload(self, blob, name):
+                if not isinstance(blob, bytes):
+                    raise TypeError(
+                        "bytes or str expected, not "
+                        + type(blob).__name__)
+                return self.inner.upload(blob, name)
+            def __getattr__(self, k): return getattr(self.inner, k)
+
+        drive3 = Drive(home, v, StrictBackend(primary))
+        drive3.index.db.execute("DELETE FROM mirror_chunks")
+        drive3.index.db.commit()
+        strict_mirror = StrictBackend(LocalBackend(home / "mirror2"))
+        while True:
+            pending = drive3.mirror_pending(limit=1)
+            if not pending:
+                break
+            drive3.mirror_copy_chunk(strict_mirror,
+                                     pending[0]["plain_sha"])
+        assert drive3.mirror_status()["files_done"] == 1
     print("ALL MIRROR TESTS PASSED")
 
 
