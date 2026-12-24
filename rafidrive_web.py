@@ -310,6 +310,8 @@ class Handler(BaseHTTPRequestHandler):
         path = u.path
         if path == "/api/app/ping":
             return self.api_app_ping()
+        if path == "/api/app/stats":
+            return self.api_app_stats()
         if path == "/api/app/upload/status":
             return self.api_app_upload_status(q)
         if path == "/":
@@ -862,6 +864,12 @@ class Handler(BaseHTTPRequestHandler):
         self._complete_upload(str(self.body_json().get("upload_id", "")))
 
     # ---------- app chunked upload (X-App-Token, resumable)
+    def api_app_stats(self):
+        # Same payload as /api/stats, app-token lane for the iOS home card.
+        if self._require_app_token() is None:
+            return
+        self.api_stats()
+
     def api_app_upload_init(self):
         if self._require_app_token() is None:
             return
