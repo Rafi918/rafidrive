@@ -104,7 +104,7 @@ function tileHTML(f, i = 0){
   const sel = selected.has(f.id) ? " selected" : "";
   let face;
   if (f.thumb)
-    face = `<img loading="lazy" src="/api/file/${f.id}/thumb" alt="">`;
+    face = `<img loading="lazy" decoding="async" src="/api/file/${f.id}/thumb" alt="">`;
   else
     face = `<div class="file-face">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h7l4 4v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M14 3v4h4"/></svg>
@@ -201,8 +201,11 @@ $("#select-btn").onclick = () => setSelecting(!selecting);
 $("#sel-cancel").onclick = () => setSelecting(false);
 $("#sel-delete").onclick = async () => {
   if (!confirm(`حذف ${selected.size} ملف؟ يبقن بالمهملات ٣٠ يوم.`)) return;
-  for (const id of selected)
-    await api(`/api/file/${id}/delete`, {method:"POST", body:"{}"});
+  const batch = await api("/api/files/batch", {method:"POST",
+    body: JSON.stringify({action:"delete", ids:[...selected]})});
+  if (!batch.ok)  // older server: per-file loop
+    for (const id of selected)
+      await api(`/api/file/${id}/delete`, {method:"POST", body:"{}"});
   toast("انحذفن — يبقن بالمهملات ٣٠ يوم");
   setSelecting(false); loadStats(); loadFiles();
 };
@@ -240,11 +243,25 @@ function showLb(dir = 0){
     `<b>${esc(f.name)}</b><small>${fmtSize(f.size)} · ${fmtDate(f.created_at)}` +
     `${f.verified ? " · موثّق ✓" : " · غير موثّق"}</small>`;
   const stage = $("#lb-stage");
-  if (f.kind === "photo")
-    stage.innerHTML = `<img src="/api/file/${f.id}/content" alt="${esc(f.name)}">`;
+  if (f.kind === "photo"){
+    // Sharp immediately: the 1600px preview is generated at upload
+    // and served from local disk; the original swaps in when it has
+    // fully arrived (and only if the browser can decode it, e.g.
+    // HEIC outside Safari keeps the preview instead of breaking).
+    stage.innerHTML = `<img src="/api/file/${f.id}/thumb?w=1600" alt="${esc(f.name)}">`;
+    const img = stage.querySelector("img"), full = new Image();
+    full.onload = () => { if (img.isConnected && full.naturalWidth)
+      img.src = full.src; };
+    full.src = `/api/file/${f.id}/content`;
+  }
   else if (f.kind === "video")
     stage.innerHTML = `<video src="/api/file/${f.id}/content" controls playsinline
-      ${f.thumb ? `poster="/api/file/${f.id}/thumb"` : ""}></video>`;
+      ${f.thumb ? `poster="/api/file/${f.id}/thumb?w=960"` : ""}></video>`;
+  // Neighbours' detail previews warm in the background so swiping
+  // lands on an already-sharp image (immutable-cached by the server).
+  for (const n of [list[lbIndex - 1], list[lbIndex + 1]])
+    if (n && n.kind === "photo")
+      new Image().src = `/api/file/${n.id}/thumb?w=1600`;
   else
     stage.innerHTML = `<div class="file-view"><h3>${esc(f.name)}</h3>
       <p>${fmtSize(f.size)}</p><p>هذا النوع ينزل حتى يفتح بتطبيقه.</p></div>`;
@@ -364,12 +381,20 @@ async function uploadOne(file){
     }
     await Promise.all(Array.from(
       {length: Math.min(PARALLEL, offsets.length)}, worker));
+    if (!init.upload_id) throw new Error("init");
     const done = await (await api("/api/upload/complete", {method:"POST",
       body: JSON.stringify({upload_id: init.upload_id})})).json();
+    if (!done.job_id) throw new Error("complete");
     state.textContent = "دا يتشفّر ويتوثّق…";
+    let unknownPolls = 0;
     for (;;){
       await new Promise(r => setTimeout(r, 900));
       const job = await (await api(`/api/jobs/${done.job_id}`)).json();
+      // Server restart wipes the in-memory jobs dict: "unknown"
+      // forever must surface as an error, not an endless spinner.
+      // (Staging resume still finishes the upload server-side.)
+      if (job.state === "unknown" && ++unknownPolls > 10)
+        throw new Error("job lost");
       if (job.progress) bar.style.width =
         Math.max(70, Math.min(99, job.progress)) + "%";
       if (job.state === "done"){

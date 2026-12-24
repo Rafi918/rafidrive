@@ -33,7 +33,9 @@ import os
 import secrets
 import sqlite3
 import sys
+import threading
 import time
+import zlib
 from pathlib import Path
 
 from argon2.low_level import Type, hash_secret_raw
@@ -64,6 +66,15 @@ def _open(key: bytes, blob: bytes, aad: bytes = b"") -> bytes:
 
 def encrypt_chunk(master: bytes, plain: bytes, plain_sha: str) -> bytes:
     return MAGIC + _seal(master, plain, b"rafidrive-chunk-v1:" + plain_sha.encode())
+
+
+def _capture(fn, arg):
+    """fn(arg) -> None, or the exception it raised (for pool.map)."""
+    try:
+        fn(arg)
+        return None
+    except Exception as e:
+        return e
 
 
 def decrypt_chunk(master: bytes, blob: bytes, plain_sha: str) -> bytes:
@@ -131,19 +142,34 @@ class Vault:
                 self.master, self.secrets_path.read_bytes(),
                 b"rafidrive-secrets-v1"))
 
-    def _write_meta(self) -> None:
-        tmp = self.meta_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.meta, indent=2))
+    @staticmethod
+    def _atomic_write(path: Path, data: bytes) -> None:
+        """Write+fsync+rename+fsync-dir: a power cut must not leave a
+        zero-length vault/secrets file behind the rename."""
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
-        tmp.replace(self.meta_path)
+        tmp.replace(path)
+        try:
+            dfd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+
+    def _write_meta(self) -> None:
+        self._atomic_write(self.meta_path,
+                           json.dumps(self.meta, indent=2).encode())
 
     def save_secrets(self) -> None:
         blob = _seal(self.master, json.dumps(self.secrets).encode(),
                      b"rafidrive-secrets-v1")
-        tmp = self.secrets_path.with_suffix(".tmp")
-        tmp.write_bytes(blob)
-        os.chmod(tmp, 0o600)
-        tmp.replace(self.secrets_path)
+        self._atomic_write(self.secrets_path, blob)
 
     @property
     def chunk_size(self) -> int:
@@ -165,18 +191,38 @@ CREATE TABLE IF NOT EXISTS chunk_store(
   plain_sha TEXT PRIMARY KEY, msg_id INTEGER NOT NULL,
   enc_size INTEGER NOT NULL, uploaded_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_files_path ON files(path, version);
+CREATE INDEX IF NOT EXISTS idx_files_sha ON files(sha256);
+CREATE INDEX IF NOT EXISTS idx_files_live ON files(deleted_at, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_chunks_sha ON chunks(plain_sha);
 """
 
 
 class Index:
     def __init__(self, home: Path):
+        import threading
+        # One shared connection, many threads (HTTP handlers, job and
+        # verify threads): sqlite3 connections are not safe for
+        # concurrent use, and `with self.db:` transaction state is
+        # per-connection, so every multi-statement DB section must
+        # hold this lock. Callers doing raw db.execute outside Drive
+        # should hold it too.
+        self.lock = threading.RLock()
         self.db = sqlite3.connect(home / "index.sqlite",
                                   check_same_thread=False, timeout=30)
         self.db.row_factory = sqlite3.Row
+        # WAL: gallery reads no longer block behind upload writes (and
+        # vice versa); NORMAL sync keeps commits cheap on the HDD/SD
+        # class storage this runs on. The -wal/-shm sidecars get the
+        # same 0600 as the database itself.
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA busy_timeout=30000")
+        self.db.execute("PRAGMA cache_size=-16000")
         self.db.executescript(SCHEMA)
-        p = home / "index.sqlite"
-        if p.exists():
-            os.chmod(p, 0o600)
+        for suffix in ("", "-wal", "-shm"):
+            p = home / f"index.sqlite{suffix}"
+            if p.exists():
+                os.chmod(p, 0o600)
 
     def latest(self, path: str):
         """Newest version overall; callers check deleted_at themselves,
@@ -186,14 +232,17 @@ class Index:
             "ORDER BY version DESC LIMIT 1", (path,)).fetchone()
 
     def manifest(self) -> dict:
-        files = [dict(r) for r in self.db.execute("SELECT * FROM files")]
-        chunks = [dict(r) for r in self.db.execute("SELECT * FROM chunks")]
-        store = [dict(r) for r in self.db.execute("SELECT * FROM chunk_store")]
+        with self.lock:
+            files = [dict(r) for r in self.db.execute("SELECT * FROM files")]
+            chunks = [dict(r) for r in
+                      self.db.execute("SELECT * FROM chunks")]
+            store = [dict(r) for r in
+                     self.db.execute("SELECT * FROM chunk_store")]
         return {"version": 1, "exported_at": int(time.time()),
                 "files": files, "chunks": chunks, "chunk_store": store}
 
     def load_manifest(self, m: dict) -> None:
-        with self.db:
+        with self.lock, self.db:
             for t in ("files", "chunks", "chunk_store"):
                 self.db.execute(f"DELETE FROM {t}")
             for r in m["files"]:
@@ -216,14 +265,21 @@ class LocalBackend:
     """Directory-backed store. Used for tests and offline development."""
 
     def __init__(self, root: Path):
+        import threading
         self.root = root
         root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
         self._next = max([int(p.stem) for p in root.glob("*.bin")] + [0]) + 1
 
     def upload(self, blob: bytes, name: str) -> int:
-        msg_id = self._next
-        self._next += 1
-        (self.root / f"{msg_id}.bin").write_bytes(blob)
+        # Parallel put() workers share this backend: without the lock
+        # two uploads can take the same msg_id and overwrite each other.
+        with self._lock:
+            msg_id = self._next
+            self._next += 1
+        tmp = self.root / f"{msg_id}.{secrets.token_hex(4)}.tmp"
+        tmp.write_bytes(blob)
+        tmp.replace(self.root / f"{msg_id}.bin")
         return msg_id
 
     def download(self, msg_id: int) -> bytes:
@@ -259,6 +315,25 @@ class TelegramBackend:
         self._up_sem = None
         self._down_sem = None
         self._send_lock = None
+        # Global part concurrency caps. Per-chunk semaphores alone let
+        # 8 uploads x 32 parts (256 requests) or 6 downloads x 16
+        # parts (96) pile onto one MTProto session + proxy; past the
+        # bandwidth limit that only adds queueing and memory. The caps
+        # are env-tunable so Kali can A/B them without a code edit:
+        #   RAFIDRIVE_TG_UP_PARTS / RAFIDRIVE_TG_DOWN_PARTS (default 32)
+        #   RAFIDRIVE_TG_UP_CHUNKS / RAFIDRIVE_TG_DOWN_CHUNKS (8 / 6)
+        self._up_parts = max(4, int(os.environ.get(
+            "RAFIDRIVE_TG_UP_PARTS", "32")))
+        self._down_parts = max(4, int(os.environ.get(
+            "RAFIDRIVE_TG_DOWN_PARTS", "32")))
+        self._up_part_sem = None
+        self._down_part_sem = None
+        # msg_id -> (fetched_at, doc_id, access_hash, file_reference,
+        # size). Skips one get_messages RPC per chunk download; the
+        # file_reference is refreshed on expiry (see _download).
+        self._doc_cache: dict[int, tuple] = {}
+        self._doc_ttl = float(os.environ.get(
+            "RAFIDRIVE_TG_DOC_TTL", "1800"))
 
     def _run(self, coro):
         import asyncio
@@ -284,8 +359,12 @@ class TelegramBackend:
             raise SystemExit("مو مسجل دخول — شغّل: rafidrive login")
         self._channel_entity = await self.client.get_entity(
             PeerChannel(int(self.channel_id)))
-        self._up_sem = asyncio.Semaphore(8)
-        self._down_sem = asyncio.Semaphore(6)
+        self._up_sem = asyncio.Semaphore(max(1, int(os.environ.get(
+            "RAFIDRIVE_TG_UP_CHUNKS", "8"))))
+        self._down_sem = asyncio.Semaphore(max(1, int(os.environ.get(
+            "RAFIDRIVE_TG_DOWN_CHUNKS", "6"))))
+        self._up_part_sem = asyncio.Semaphore(self._up_parts)
+        self._down_part_sem = asyncio.Semaphore(self._down_parts)
         self._send_lock = asyncio.Lock()
 
     async def _pace(self):
@@ -307,10 +386,9 @@ class TelegramBackend:
         parts = [blob[i:i + part_size]
                  for i in range(0, len(blob), part_size)] or [b""]
         file_id = secrets.randbits(63)
-        sem = asyncio.Semaphore(32)
 
         async def send_part(i, data):
-            async with sem:
+            async with self._up_part_sem:
                 while True:
                     try:
                         await self.client(SaveBigFilePartRequest(
@@ -335,33 +413,65 @@ class TelegramBackend:
                           file=sys.stderr)
                     await asyncio.sleep(e.seconds + 5)
 
-    async def _download(self, msg_id: int) -> bytes:
-        """Parallel range download, 16 parts at a time."""
-        import asyncio
-        from telethon.tl.functions.upload import GetFileRequest
+    async def _doc_location(self, msg_id: int, fresh: bool = False):
+        """(location, size) for a chunk message, cached for _doc_ttl
+        so repeat downloads skip the get_messages round trip."""
         from telethon.tl.types import InputDocumentFileLocation
-        async with self._down_sem:
+        hit = self._doc_cache.get(msg_id)
+        if hit and not fresh and time.time() - hit[0] < self._doc_ttl:
+            _, doc_id, access_hash, ref, size = hit
+        else:
             msg = await self.client.get_messages(
                 self._channel_entity, ids=msg_id)
             if msg is None or msg.document is None:
                 raise ValueError(f"الرسالة {msg_id} مو موجودة بالقناة")
             doc = msg.document
-            location = InputDocumentFileLocation(
-                doc.id, doc.access_hash, doc.file_reference, "")
-            part_size = 512 * 1024
-            offsets = list(range(0, doc.size, part_size)) or [0]
-            sem = asyncio.Semaphore(16)
-            out = [b""] * len(offsets)
+            doc_id, access_hash = doc.id, doc.access_hash
+            ref, size = doc.file_reference, doc.size
+            self._doc_cache[msg_id] = (time.time(), doc_id, access_hash,
+                                       ref, size)
+        return InputDocumentFileLocation(doc_id, access_hash, ref, ""), size
 
-            async def fetch(i, offset):
-                async with sem:
-                    res = await self.client(GetFileRequest(
-                        location, offset, part_size))
-                    out[i] = res.bytes
+    async def _download(self, msg_id: int) -> bytearray:
+        """Parallel part download under the global part cap. Parts
+        land directly in one preallocated buffer (no join copy), a
+        FloodWait retries just that part instead of failing the whole
+        chunk mid-stream, and an expired file_reference refreshes the
+        document location and retries once."""
+        import asyncio
+        from telethon.errors import FloodWaitError
+        from telethon.tl.functions.upload import GetFileRequest
+        async with self._down_sem:
+            for attempt in (0, 1):
+                location, size = await self._doc_location(
+                    msg_id, fresh=bool(attempt))
+                part_size = 512 * 1024
+                offsets = list(range(0, size, part_size)) or [0]
+                out = bytearray(size)
 
-            await asyncio.gather(
-                *(fetch(i, o) for i, o in enumerate(offsets)))
-            return b"".join(out)[:doc.size]
+                async def fetch(offset):
+                    async with self._down_part_sem:
+                        for tries in range(6):
+                            try:
+                                res = await self.client(GetFileRequest(
+                                    location, offset, part_size))
+                                out[offset:offset + len(res.bytes)] = \
+                                    res.bytes
+                                return
+                            except FloodWaitError as e:
+                                if tries == 5:
+                                    raise
+                                await asyncio.sleep(e.seconds + 5)
+
+                try:
+                    await asyncio.gather(*(fetch(o) for o in offsets))
+                    return out
+                except Exception:
+                    # Stale file_reference is the common failure here;
+                    # one fresh-location retry, then surface the error.
+                    self._doc_cache.pop(msg_id, None)
+                    if attempt:
+                        raise
 
     async def _delete(self, msg_id: int) -> None:
         await self.client.delete_messages(self._channel_entity, [msg_id])
@@ -402,16 +512,56 @@ class TelegramBackend:
 
 # ---------------------------------------------------------------- drive
 class Drive:
-    def __init__(self, home: Path, vault: Vault, backend):
+    def __init__(self, home: Path, vault: Vault, backend,
+                 manifest_debounce: float = 0.0):
         self.home = home
         self.vault = vault
         self.backend = backend
         self.index = Index(home)
+        # >0 (web server): coalesce manifest pushes. Every put/verify/
+        # delete used to upload the whole manifest (paced send), so a
+        # 100-photo bulk upload meant ~200 manifest uploads. With a
+        # debounce window a burst becomes one trailing push. The local
+        # index stays authoritative; only the recovery snapshot lags
+        # by the window, and flush_manifest() on shutdown closes it.
+        # CLI keeps 0 = immediate, exactly as before.
+        self._manifest_debounce = manifest_debounce
+        self._manifest_lock = threading.Lock()
+        self._manifest_timer: threading.Timer | None = None
+        self._manifest_pending = False
 
     # -- manifest replication
     def push_manifest(self) -> None:
-        blob = MAGIC + _seal(self.vault.master,
-                             json.dumps(self.index.manifest()).encode(),
+        if not self._manifest_debounce:
+            return self._push_manifest_now()
+        with self._manifest_lock:
+            self._manifest_pending = True
+            if self._manifest_timer is None:
+                self._manifest_timer = threading.Timer(
+                    self._manifest_debounce, self.flush_manifest)
+                self._manifest_timer.daemon = True
+                self._manifest_timer.start()
+
+    def flush_manifest(self) -> None:
+        with self._manifest_lock:
+            timer, self._manifest_timer = self._manifest_timer, None
+            pending, self._manifest_pending = self._manifest_pending, False
+        if timer is not None:
+            timer.cancel()
+        if pending:
+            self._push_manifest_now()
+
+    def _push_manifest_now(self) -> None:
+        raw = json.dumps(self.index.manifest(),
+                         separators=(",", ":")).encode()
+        # Large libraries: zlib before sealing cuts the manifest
+        # upload several-fold. Small ones keep the exact old format;
+        # pull_manifest reads both ("Z1" prefix can never start JSON).
+        # Note: an OLD binary cannot read a compressed manifest —
+        # recovery-only path, local index is unaffected.
+        payload = b"Z1" + zlib.compress(raw, 6) if len(raw) > 256 * 1024 \
+            else raw
+        blob = MAGIC + _seal(self.vault.master, payload,
                              b"rafidrive-manifest-v1")
         self.backend.set_manifest(blob)
 
@@ -419,19 +569,27 @@ class Drive:
         blob = getattr(self.backend, "latest_manifest_blob", lambda: None)()
         if not blob:
             return False
-        m = json.loads(_open(self.vault.master, blob[len(MAGIC):],
-                             b"rafidrive-manifest-v1"))
+        plain = _open(self.vault.master, blob[len(MAGIC):],
+                      b"rafidrive-manifest-v1")
+        if plain.startswith(b"Z1"):
+            plain = zlib.decompress(plain[2:])
+        m = json.loads(plain)
         self.index.load_manifest(m)
         return True
 
     # -- put / get
     def put(self, local: Path, remote_path: str, verify: bool = True,
-            progress=None) -> dict:
-        """Chunks upload+verify in parallel (4 at a time); a chunk is
-        only recorded after its re-downloaded copy decrypts and its
-        hash matches, exactly as before — just overlapped."""
-        import threading
-        from concurrent.futures import ThreadPoolExecutor
+            progress=None, chunk_sink=None) -> dict:
+        """Chunks upload+verify in parallel; a chunk is only recorded
+        after its re-downloaded copy decrypts and its hash matches,
+        exactly as before — just overlapped. chunk_sink(plain_sha,
+        plain), if given, receives each plaintext chunk (the web
+        server warms its streaming cache with it, so a just-uploaded
+        file opens from local disk instead of re-downloading from
+        Telegram; bytes are content-addressed by their own verified
+        hash, so caching before Telegram verification cannot serve
+        wrong data). Sink failures never fail the upload."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
         size = local.stat().st_size
         whole = hashlib.sha256()
         chunk_rows = []
@@ -445,7 +603,6 @@ class Drive:
                 chunk_rows.append(
                     (idx, hashlib.sha256(plain).hexdigest(), len(plain)))
                 idx += 1
-        db_lock = threading.Lock()
         done_count = [0]
         reused = uploaded = 0
 
@@ -454,7 +611,18 @@ class Drive:
             with open(local, "rb") as fh:
                 fh.seek(idx * self.vault.chunk_size)
                 plain = fh.read(chunk_rows[idx][2])
-            with db_lock:
+            # The file may have changed between the hashing pass and
+            # now (late chunk write into staging, edited source):
+            # never store bytes under a hash they do not match, or
+            # verify=False would record a permanently corrupt chunk.
+            if hashlib.sha256(plain).hexdigest() != sha:
+                raise ValueError("الملف تغيّر أثناء الرفع — أعد المحاولة")
+            if chunk_sink is not None:
+                try:
+                    chunk_sink(sha, plain)
+                except Exception:
+                    pass
+            with self.index.lock:
                 row = self.index.db.execute(
                     "SELECT msg_id FROM chunk_store WHERE plain_sha=?",
                     (sha,)).fetchone()
@@ -467,26 +635,32 @@ class Drive:
             if verify:
                 back = self.backend.download(msg_id)
                 decrypt_chunk(self.vault.master, back, sha)
-            with db_lock, self.index.db:
+            with self.index.lock, self.index.db:
                 self.index.db.execute(
                     "INSERT OR REPLACE INTO chunk_store VALUES (?,?,?,?)",
                     (sha, msg_id, len(blob), int(time.time())))
             return "uploaded"
 
         if chunk_rows:
+            # as_completed, not map: progress reflects chunks actually
+            # done, not head-of-line order.
             with ThreadPoolExecutor(max_workers=8) as pool:
-                for outcome in pool.map(store_chunk,
-                                        range(len(chunk_rows))):
-                    if outcome == "reused":
+                futures = [pool.submit(store_chunk, i)
+                           for i in range(len(chunk_rows))]
+                for fut in as_completed(futures):
+                    if fut.result() == "reused":
                         reused += 1
                     else:
                         uploaded += 1
                     done_count[0] += 1
                     if progress:
                         progress(done_count[0], len(chunk_rows))
-        prev = self.index.latest(remote_path)
-        version = (prev["version"] + 1) if prev else 1
-        with self.index.db:
+        # Version allocation + insert must be atomic: two concurrent
+        # puts of the same path otherwise both take version N and the
+        # listing (MAX(version) join) returns the path twice.
+        with self.index.lock, self.index.db:
+            prev = self.index.latest(remote_path)
+            version = (prev["version"] + 1) if prev else 1
             cur = self.index.db.execute(
                 "INSERT INTO files(path,size,sha256,version,verified,"
                 "created_at) VALUES (?,?,?,?,?,?)",
@@ -503,40 +677,48 @@ class Drive:
                 "reused": reused, "verified": verify,
                 "sha256": whole.hexdigest()}
 
-    def verify_file(self, file_id: int) -> bool:
+    def verify_file(self, file_id: int, chunk_sink=None) -> bool:
         """Background verification: every chunk re-downloaded,
-        decrypted and hash-checked; only then verified=1."""
+        decrypted and hash-checked; only then verified=1.
+        chunk_sink(plain_sha, plain) optionally keeps the verified
+        plaintext (web streaming cache) instead of discarding the
+        download the verification just paid for."""
         from concurrent.futures import ThreadPoolExecutor
-        chunks = self.index.db.execute(
-            "SELECT * FROM chunks WHERE file_id=? ORDER BY idx",
-            (file_id,)).fetchall()
+        with self.index.lock:
+            chunks = self.index.db.execute(
+                "SELECT * FROM chunks WHERE file_id=? ORDER BY idx",
+                (file_id,)).fetchall()
 
         def check(c):
-            store = self.index.db.execute(
-                "SELECT msg_id FROM chunk_store WHERE plain_sha=?",
-                (c["plain_sha"],)).fetchone()
+            with self.index.lock:
+                store = self.index.db.execute(
+                    "SELECT msg_id FROM chunk_store WHERE plain_sha=?",
+                    (c["plain_sha"],)).fetchone()
             if not store:
                 raise ValueError("قطعة مفقودة")
-            decrypt_chunk(self.vault.master,
-                          self.backend.download(store["msg_id"]),
-                          c["plain_sha"])
+            plain = decrypt_chunk(self.vault.master,
+                                  self.backend.download(store["msg_id"]),
+                                  c["plain_sha"])
+            if chunk_sink is not None:
+                try:
+                    chunk_sink(c["plain_sha"], plain)
+                except Exception:
+                    pass
         if chunks:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 list(pool.map(check, chunks))
-        with self.index.db:
+        with self.index.lock, self.index.db:
             self.index.db.execute(
                 "UPDATE files SET verified=1 WHERE id=?", (file_id,))
         self.push_manifest()
         return True
 
     def get(self, remote_path: str, dest: Path) -> dict:
-        row = self.index.latest(remote_path)
-        if not row or row["deleted_at"] is not None:
-            raise SystemExit(f"مو موجود: {remote_path}")
-        whole = hashlib.sha256()
-        tmp = dest.with_suffix(dest.suffix + ".part")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with open(tmp, "wb") as out:
+        with self.index.lock:
+            row = self.index.latest(remote_path)
+            if not row or row["deleted_at"] is not None:
+                raise SystemExit(f"مو موجود: {remote_path}")
+            plan = []
             for c in self.index.db.execute(
                     "SELECT * FROM chunks WHERE file_id=? ORDER BY idx",
                     (row["id"],)):
@@ -545,105 +727,218 @@ class Drive:
                     (c["plain_sha"],)).fetchone()
                 if not store:
                     raise SystemExit("قطعة مفقودة من الفهرس")
-                plain = decrypt_chunk(self.vault.master,
-                                      self.backend.download(store["msg_id"]),
-                                      c["plain_sha"])
-                whole.update(plain)
-                out.write(plain)
+                plan.append((c["plain_sha"], store["msg_id"]))
+        whole = hashlib.sha256()
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # Bounded lookahead window: chunks download in parallel but
+        # only WINDOW plaintexts are ever held, however slow the disk.
+        from concurrent.futures import ThreadPoolExecutor
+        window = 4
+
+        def fetch(item):
+            plain_sha, msg_id = item
+            return decrypt_chunk(self.vault.master,
+                                 self.backend.download(msg_id), plain_sha)
+        try:
+            with open(tmp, "wb") as out, \
+                    ThreadPoolExecutor(max_workers=window) as pool:
+                futures = [pool.submit(fetch, item)
+                           for item in plan[:window]]
+                for i in range(len(plan)):
+                    plain = futures[i].result()
+                    if i + window < len(plan):
+                        futures.append(pool.submit(
+                            fetch, plan[i + window]))
+                    whole.update(plain)
+                    out.write(plain)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         if whole.hexdigest() != row["sha256"]:
             tmp.unlink(missing_ok=True)
             raise SystemExit("بصمة الملف ما طابقت — ما سلّمتك ملف تالف")
         tmp.replace(dest)
         return {"path": remote_path, "size": row["size"],
                 "sha256": row["sha256"]}
-
     def ls(self, prefix: str = "") -> list[dict]:
-        rows = self.index.db.execute(
-            "SELECT f.* FROM files f JOIN (SELECT path, MAX(version) v "
-            "FROM files GROUP BY path) m "
-            "ON f.path=m.path AND f.version=m.v "
-            "WHERE f.deleted_at IS NULL AND f.path LIKE ? ORDER BY f.path",
-            (prefix + "%",)).fetchall()
+        esc = prefix.replace("\\", "\\\\").replace("%", "\\%") \
+            .replace("_", "\\_")
+        with self.index.lock:
+            rows = self.index.db.execute(
+                "SELECT f.* FROM files f JOIN (SELECT path, MAX(version) v "
+                "FROM files GROUP BY path) m "
+                "ON f.path=m.path AND f.version=m.v "
+                "WHERE f.deleted_at IS NULL AND f.path LIKE ? ESCAPE '\\' "
+                "ORDER BY f.path",
+                (esc + "%",)).fetchall()
         return [dict(r) for r in rows]
 
     def rm(self, remote_path: str) -> None:
-        row = self.index.latest(remote_path)
-        if not row or row["deleted_at"] is not None:
-            raise SystemExit(f"مو موجود: {remote_path}")
-        with self.index.db:
+        with self.index.lock, self.index.db:
+            row = self.index.latest(remote_path)
+            if not row or row["deleted_at"] is not None:
+                raise SystemExit(f"مو موجود: {remote_path}")
             self.index.db.execute(
                 "UPDATE files SET deleted_at=? WHERE id=?",
                 (int(time.time()), row["id"]))
         self.push_manifest()
 
     def restore(self, remote_path: str) -> None:
-        row = self.index.db.execute(
-            "SELECT * FROM files WHERE path=? AND deleted_at IS NOT NULL "
-            "ORDER BY version DESC LIMIT 1", (remote_path,)).fetchone()
-        if not row:
-            raise SystemExit("ما لكيت نسخة محذوفة لهذا المسار")
-        with self.index.db:
+        with self.index.lock, self.index.db:
+            latest = self.index.latest(remote_path)
+            if not latest or latest["deleted_at"] is None:
+                # A newer live version exists (or nothing at all):
+                # restoring an older tombstone would leave two live
+                # versions and the listing would hide the restored one.
+                raise SystemExit("ما لكيت نسخة محذوفة لهذا المسار")
             self.index.db.execute(
-                "UPDATE files SET deleted_at=NULL WHERE id=?", (row["id"],))
+                "UPDATE files SET deleted_at=NULL WHERE id=?",
+                (latest["id"],))
         self.push_manifest()
 
+    def rm_many(self, paths) -> int:
+        """Batch tombstone: one transaction, one manifest push.
+        Missing/already-deleted paths are skipped; returns count.
+        (Per-file rm() in a loop paid a paced manifest upload each.)"""
+        done = 0
+        with self.index.lock, self.index.db:
+            for path in paths:
+                row = self.index.latest(path)
+                if row and row["deleted_at"] is None:
+                    self.index.db.execute(
+                        "UPDATE files SET deleted_at=? WHERE id=?",
+                        (int(time.time()), row["id"]))
+                    done += 1
+        if done:
+            self.push_manifest()
+        return done
+
+    def restore_many(self, paths) -> int:
+        """Batch restore, same latest-version rule as restore()."""
+        done = 0
+        with self.index.lock, self.index.db:
+            for path in paths:
+                latest = self.index.latest(path)
+                if latest and latest["deleted_at"] is not None:
+                    self.index.db.execute(
+                        "UPDATE files SET deleted_at=NULL WHERE id=?",
+                        (latest["id"],))
+                    done += 1
+        if done:
+            self.push_manifest()
+        return done
+
     def purge(self, force: bool = False) -> int:
-        """Permanently delete tombstoned chunks past retention."""
+        """Permanently delete tombstoned chunks past retention.
+
+        Only paths whose LATEST version is tombstoned past the cutoff
+        are purged. The old query matched any tombstoned version, so
+        delete-v1 + upload-v2 (live) + purge 31 days later deleted the
+        live v2 and its chunks too.
+        """
         cutoff = int(time.time()) if force else \
             int(time.time()) - RETENTION_DAYS * 86400
-        dead_paths = [r["path"] for r in self.index.db.execute(
-            "SELECT path FROM files WHERE deleted_at IS NOT NULL "
-            "AND deleted_at<=?", (cutoff,))]
-        if not dead_paths:
-            return 0
-        # Purging a path removes its whole version history, so an older
-        # version can never resurface pointing at deleted chunks.
-        marks = ",".join("?" * len(dead_paths))
-        dead_files = [r["id"] for r in self.index.db.execute(
-            f"SELECT id FROM files WHERE path IN ({marks})", dead_paths)]
-        live_shas = {r[0] for r in self.index.db.execute(
-            "SELECT DISTINCT c.plain_sha FROM chunks c JOIN files f "
-            f"ON c.file_id=f.id WHERE f.path NOT IN ({marks})", dead_paths)}
+        with self.index.lock:
+            dead_paths = [r["path"] for r in self.index.db.execute(
+                "SELECT f.path FROM files f JOIN (SELECT path, "
+                "MAX(version) v FROM files GROUP BY path) m "
+                "ON f.path=m.path AND f.version=m.v "
+                "WHERE f.deleted_at IS NOT NULL AND f.deleted_at<=?",
+                (cutoff,))]
+            if not dead_paths:
+                return 0
+            # Purging a path removes its whole version history, so an
+            # older version can never resurface pointing at deleted
+            # chunks. Snapshot everything under the lock; backend
+            # deletes happen outside it.
+            marks = ",".join("?" * len(dead_paths))
+            dead_files = [r["id"] for r in self.index.db.execute(
+                f"SELECT id FROM files WHERE path IN ({marks})",
+                dead_paths)]
+            live_shas = {r[0] for r in self.index.db.execute(
+                "SELECT DISTINCT c.plain_sha FROM chunks c JOIN files f "
+                f"ON c.file_id=f.id WHERE f.path NOT IN ({marks})",
+                dead_paths)}
+            plan = []  # (sha, msg_id) chunks safe to delete remotely
+            seen = set()
+            for fid in dead_files:
+                for c in self.index.db.execute(
+                        "SELECT plain_sha FROM chunks WHERE file_id=?",
+                        (fid,)):
+                    sha = c["plain_sha"]
+                    if sha in live_shas or sha in seen:
+                        continue
+                    seen.add(sha)
+                    store = self.index.db.execute(
+                        "SELECT msg_id FROM chunk_store WHERE plain_sha=?",
+                        (sha,)).fetchone()
+                    if store:
+                        plan.append((sha, store["msg_id"]))
         purged = 0
-        for fid in dead_files:
-            for c in self.index.db.execute(
-                    "SELECT plain_sha FROM chunks WHERE file_id=?", (fid,)):
-                sha = c["plain_sha"]
-                if sha in live_shas:
-                    continue
-                store = self.index.db.execute(
-                    "SELECT msg_id FROM chunk_store WHERE plain_sha=?",
-                    (sha,)).fetchone()
-                if store:
-                    self.backend.delete(store["msg_id"])
-                    with self.index.db:
-                        self.index.db.execute(
-                            "DELETE FROM chunk_store WHERE plain_sha=?", (sha,))
-                    purged += 1
-            with self.index.db:
-                self.index.db.execute("DELETE FROM chunks WHERE file_id=?",
-                                      (fid,))
-                self.index.db.execute("DELETE FROM files WHERE id=?", (fid,))
+        for sha, msg_id in plan:
+            self.backend.delete(msg_id)
+            with self.index.lock, self.index.db:
+                self.index.db.execute(
+                    "DELETE FROM chunk_store WHERE plain_sha=?", (sha,))
+            purged += 1
+        with self.index.lock, self.index.db:
+            for fid in dead_files:
+                self.index.db.execute(
+                    "DELETE FROM chunks WHERE file_id=?", (fid,))
+                self.index.db.execute(
+                    "DELETE FROM files WHERE id=?", (fid,))
         self.push_manifest()
         return purged
 
     def verify_all(self) -> dict:
-        ok = bad = 0
+        """Every chunk of every live file, checked 8-wide across
+        files instead of one chunk at a time."""
+        from concurrent.futures import ThreadPoolExecutor
+        plans = {}   # path -> [(plain_sha, msg_id)] or exception
         for row in self.ls():
             try:
-                for c in self.index.db.execute(
-                        "SELECT * FROM chunks WHERE file_id=? ORDER BY idx",
-                        (row["id"],)):
-                    store = self.index.db.execute(
-                        "SELECT msg_id FROM chunk_store WHERE plain_sha=?",
-                        (c["plain_sha"],)).fetchone()
-                    decrypt_chunk(self.vault.master,
-                                  self.backend.download(store["msg_id"]),
-                                  c["plain_sha"])
-                ok += 1
+                with self.index.lock:
+                    plan = []
+                    for c in self.index.db.execute(
+                            "SELECT * FROM chunks WHERE file_id=? "
+                            "ORDER BY idx", (row["id"],)):
+                        store = self.index.db.execute(
+                            "SELECT msg_id FROM chunk_store "
+                            "WHERE plain_sha=?",
+                            (c["plain_sha"],)).fetchone()
+                        if not store:
+                            raise ValueError("قطعة مفقودة")
+                        plan.append((c["plain_sha"], store["msg_id"]))
+                plans[row["path"]] = plan
             except Exception as e:
+                plans[row["path"]] = e
+
+        def check(item):
+            plain_sha, msg_id = item
+            decrypt_chunk(self.vault.master,
+                          self.backend.download(msg_id), plain_sha)
+        tasks = [item for plan in plans.values()
+                 if isinstance(plan, list) for item in plan]
+        # Dedup identical chunks shared between files.
+        tasks = list(dict.fromkeys(tasks))
+        failed = set()
+        if tasks:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for item, fut in zip(tasks, pool.map(
+                        lambda it: _capture(check, it), tasks)):
+                    if fut is not None:
+                        failed.add(item[0])
+        ok = bad = 0
+        for path, plan in plans.items():
+            if isinstance(plan, Exception):
                 bad += 1
-                print(f"تالف/مفقود: {row['path']} ({e})", file=sys.stderr)
+                print(f"تالف/مفقود: {path} ({plan})", file=sys.stderr)
+            elif any(sha in failed for sha, _ in plan):
+                bad += 1
+                print(f"تالف/مفقود: {path} (قطعة)", file=sys.stderr)
+            else:
+                ok += 1
         return {"ok": ok, "bad": bad}
 
 
@@ -689,29 +984,44 @@ def cmd_init(args):
 
 
 def cmd_login(args):
-    """Interactive login ON the Kali terminal. Codes never leave it."""
+    """Interactive login ON the Kali terminal. Codes never leave it.
+
+    Uses telethon.sync directly: TelegramBackend.client is None until
+    its async _connect() runs, so the old code crashed on .start().
+    An existing channel_id is reused — creating a fresh channel on
+    re-login would orphan every chunk/manifest in the old one.
+    """
     home = home_dir()
     v = unlock_vault(home)
     print("من my.telegram.org بحسابك الثانوي أنشئ تطبيق وجيب API ID وHash.")
     print("اكتبهم هنا بالترمنال مباشرة — لا ترسلهم بأي محادثة.")
     api_id = input("API ID: ").strip()
     api_hash = getpass.getpass("API Hash: ").strip()
-    v.secrets.update({"api_id": api_id, "api_hash": api_hash})
-    backend = TelegramBackend(v)
-    backend.client.start()  # prompts phone / code / 2FA on this terminal
-    me = backend.client.get_me()
-    print(f"تم الدخول: {me.first_name} (@{me.username}) id={me.id}")
+    from telethon.sync import TelegramClient
+    from telethon.sessions import StringSession
     from telethon.tl.functions.channels import CreateChannelRequest
-    if not v.secrets.get("channel_id"):
-        result = backend.client(CreateChannelRequest(
-            title="RafiDrive Vault",
-            about="Encrypted vault. Do not delete messages here.",
-            megagroup=False))
-        channel = result.chats[0]
-        v.secrets["channel_id"] = channel.id
-        print(f"انعملت قناة خاصة للخزنة: {channel.id}")
-    v.secrets["session"] = backend.client.session.save()
-    v.save_secrets()
+    client = TelegramClient(
+        StringSession(v.secrets.get("session") or None),
+        int(api_id), api_hash,
+        device_model="RafiDrive Kali", system_version="Linux",
+        app_version="1.0")
+    client.start()  # prompts phone / code / 2FA on this terminal
+    try:
+        me = client.get_me()
+        print(f"تم الدخول: {me.first_name} (@{me.username}) id={me.id}")
+        v.secrets.update({"api_id": api_id, "api_hash": api_hash})
+        if not v.secrets.get("channel_id"):
+            result = client(CreateChannelRequest(
+                title="RafiDrive Vault",
+                about="Encrypted vault. Do not delete messages here.",
+                megagroup=False))
+            channel = result.chats[0]
+            v.secrets["channel_id"] = channel.id
+            print(f"انعملت قناة خاصة للخزنة: {channel.id}")
+        v.secrets["session"] = client.session.save()
+        v.save_secrets()
+    finally:
+        client.disconnect()
     print("انحفظت الجلسة مشفّرة داخل الخزنة. فعّل التحقق بخطوتين بالحساب.")
 
 

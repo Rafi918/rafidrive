@@ -125,8 +125,33 @@ def test_chunk_crypto_aad_binding():
     print("chunk crypto OK")
 
 
+def test_purge_never_deletes_live_version():
+    """delete v1, upload v2 (live), purge: v2 must survive."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        drive, _ = make_drive(tmp)
+        src = tmp / "a.bin"; src.write_bytes(b"v1" * 100)
+        drive.put(src, "docs/a.bin")
+        drive.rm("docs/a.bin")
+        src.write_bytes(b"v2-live" * 100)
+        assert drive.put(src, "docs/a.bin")["version"] == 2
+        # restoring the old tombstone over a live version is refused
+        try:
+            drive.restore("docs/a.bin")
+            raise AssertionError("restore over live version accepted")
+        except SystemExit:
+            pass
+        drive.purge(force=True)
+        assert [x["path"] for x in drive.ls()] == ["docs/a.bin"]
+        out = tmp / "out.bin"
+        drive.get("docs/a.bin", out)
+        assert out.read_bytes() == b"v2-live" * 100
+    print("purge-keeps-live-version OK")
+
+
 if __name__ == "__main__":
     test_chunk_crypto_aad_binding()
     test_roundtrip_multichunk_dedup_version_trash_manifest()
     test_tamper_and_wrong_passphrase()
+    test_purge_never_deletes_live_version()
     print("ALL TESTS PASSED")

@@ -62,22 +62,25 @@ def main():
     except SessionPasswordNeededError:
         client.sign_in(password=os.environ["RAFIDRIVE_2FA"])
     me = client.get_me()
-    result = client(CreateChannelRequest(
-        title="RafiDrive Vault",
-        about="Encrypted vault. Do not delete messages here.",
-        megagroup=False))
-    channel = result.chats[0]
     vault = Vault(HOME)
     vault.unlock(passphrase=os.environ["RAFIDRIVE_PASSPHRASE"])
+    # Reuse the existing vault channel on re-login: a fresh channel
+    # would orphan every chunk and manifest in the old one.
+    channel_id = vault.secrets.get("channel_id")
+    if not channel_id:
+        result = client(CreateChannelRequest(
+            title="RafiDrive Vault",
+            about="Encrypted vault. Do not delete messages here.",
+            megagroup=False))
+        channel_id = result.chats[0].id
     vault.secrets.update({
         "api_id": str(api_id), "api_hash": api_hash,
         "session": client.session.save(),
-        "channel_id": channel.id,
+        "channel_id": channel_id,
         "account_id": me.id, "username": me.username,
     })
     vault.save_secrets()
-    status(f"done id={me.id} username={me.username} channel={channel.id}")
-    CODE_FILE.unlink(missing_ok=True)
+    status(f"done id={me.id} username={me.username} channel={channel_id}")
     PHONE_FILE.unlink(missing_ok=True)
     client.disconnect()
 
@@ -88,3 +91,7 @@ if __name__ == "__main__":
     except Exception as e:  # status carries the error class only
         status(f"error {type(e).__name__}: {str(e)[:160]}")
         raise
+    finally:
+        # The login code is single-use: never leave it on disk,
+        # including on timeout/error paths.
+        CODE_FILE.unlink(missing_ok=True)

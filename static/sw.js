@@ -1,6 +1,6 @@
 // RafiDrive service worker: network-first shell so design updates
 // always land; cache is only an offline fallback. API/media never cached.
-const CACHE = "rafidrive-shell-v6";
+const CACHE = "rafidrive-shell-v7";
 const SHELL = ["/", "/app.css", "/app.js", "/manifest.webmanifest",
                "/icon-180.png", "/icon-512.png"];
 self.addEventListener("install", e => {
