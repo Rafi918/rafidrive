@@ -1045,17 +1045,17 @@ class MirrorWorker:
     danger signal. State persists in mirror-state.json so pauses and
     the daily cap survive restarts; progress itself lives in the
     mirror_chunks table, so a restart simply resumes the scan.
-    Env: RAFIDRIVE_MIRROR_GAP (s, default 20), _JITTER (20),
-    _DAILY_BYTES (default 3 GiB), _ENABLED (0 disables)."""
+    Env: RAFIDRIVE_MIRROR_GAP (s, default 8), _JITTER (8),
+    _DAILY_BYTES (default 6 GiB), _ENABLED (0 disables)."""
 
     def __init__(self, drive: Drive, mirror_backend, home: Path):
         self.drive = drive
         self.backend = mirror_backend
         self.state_path = home / "mirror-state.json"
-        self.gap = float(os.environ.get("RAFIDRIVE_MIRROR_GAP", "20"))
-        self.jitter = float(os.environ.get("RAFIDRIVE_MIRROR_JITTER", "20"))
+        self.gap = float(os.environ.get("RAFIDRIVE_MIRROR_GAP", "8"))
+        self.jitter = float(os.environ.get("RAFIDRIVE_MIRROR_JITTER", "8"))
         self.daily_cap = int(os.environ.get(
-            "RAFIDRIVE_MIRROR_DAILY_BYTES", str(3 * 1024 ** 3)))
+            "RAFIDRIVE_MIRROR_DAILY_BYTES", str(6 * 1024 ** 3)))
         self.state = {"pause_until": 0, "day": "", "bytes_today": 0,
                       "last_error": "", "copied_total": 0,
                       "stopped_forever": False}
@@ -1164,8 +1164,11 @@ class MirrorWorker:
 
 def mirror_backend_from_secrets(vault: Vault):
     """Mirror TelegramBackend from vault secrets mirror_* keys, or
-    None when not set up. Caps are minimal on purpose: 1 chunk,
-    4 parts each way, 25s+jitter message pace."""
+    None when not set up. Caps balance speed vs account safety:
+    1 chunk at a time and 8 parts each way (primary uses 8 chunks /
+    32 parts), 10s+jitter message pace. Posting to your OWN private
+    channel is the lowest-risk Telegram action; the real load is
+    part uploads, so that is what stays capped."""
     s = vault.secrets
     if not s.get("mirror_session") or not s.get("mirror_channel_id"):
         return None
@@ -1176,10 +1179,10 @@ def mirror_backend_from_secrets(vault: Vault):
                 "api_hash": s.get("mirror_api_hash") or s["api_hash"],
                 "channel_id": s["mirror_channel_id"]}
     return TelegramBackend(
-        vault, pace_seconds=25.0, pace_jitter=20.0,
+        vault, pace_seconds=10.0, pace_jitter=10.0,
         secrets_override=override, label="RafiDrive Second Copy",
         caps={"up_chunks": 1, "down_chunks": 1,
-              "up_parts": 4, "down_parts": 4}).connect()
+              "up_parts": 8, "down_parts": 8}).connect()
 
 # ---------------------------------------------------------------- cli
 def home_dir() -> Path:
