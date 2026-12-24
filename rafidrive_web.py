@@ -164,12 +164,23 @@ class State:
         try:
             if kind == "photo":
                 from PIL import Image, ImageOps
-                with Image.open(local) as im:
-                    im = ImageOps.exif_transpose(im)
-                    info["w"], info["h"] = im.size
-                    im.thumbnail((480, 480))
-                    im.convert("RGB").save(out, "JPEG", quality=78)
-                info["thumb"] = 1
+                try:
+                    with Image.open(local) as im:
+                        im = ImageOps.exif_transpose(im)
+                        info["w"], info["h"] = im.size
+                        im.thumbnail((480, 480))
+                        im.convert("RGB").save(out, "JPEG", quality=78)
+                except Exception:
+                    # HEIC/HEIF: Pillow without pillow-heif cannot decode
+                    # iPhone photos; ffmpeg can.
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-v", "quiet", "-i", str(local),
+                         "-frames:v", "1", "-vf", "scale=480:-2",
+                         str(out)], timeout=60, check=False)
+                    if out.exists():
+                        with Image.open(out) as im:
+                            info["w"], info["h"] = im.size
+                info["thumb"] = 1 if out.exists() else 0
             elif kind == "video":
                 probe = subprocess.run(
                     ["ffprobe", "-v", "quiet", "-print_format", "json",
@@ -303,6 +314,27 @@ class Handler(BaseHTTPRequestHandler):
             return True
         self.send_json(403, {"error": "csrf"})
         return False
+
+    def send_error(self, code, message=None, explain=None):
+        # Never the stdlib HTML error page: clients (AVPlayer, the app)
+        # get short JSON for every failure, 501 included.
+        try:
+            self.send_json(code, {"error": message or "error"})
+        except Exception:
+            self.close_connection = True
+
+    def do_HEAD(self):
+        # AVPlayer / URLSession probe with HEAD before streaming.
+        self.do_GET()
+
+    def _method_not_allowed(self):
+        self.send_json(405, {"error": "method not allowed"})
+
+    do_OPTIONS = _method_not_allowed
+    do_PUT = _method_not_allowed
+    do_DELETE = _method_not_allowed
+    do_PATCH = _method_not_allowed
+    do_TRACE = _method_not_allowed
 
     # ---------- routes
     def do_GET(self):
@@ -535,7 +567,11 @@ class Handler(BaseHTTPRequestHandler):
             "SELECT * FROM chunks WHERE file_id=? ORDER BY idx",
             (file_id,)).fetchall()
         total = row["size"]
-        ctype = mimetypes.guess_type(row["path"])[0] or \
+        ctype = {".heic": "image/heic", ".heif": "image/heif",
+                 ".mov": "video/quicktime", ".m4v": "video/x-m4v",
+                 ".mkv": "video/x-matroska"}.get(
+                     Path(row["path"]).suffix.lower()) or \
+            mimetypes.guess_type(row["path"])[0] or \
             "application/octet-stream"
         start, end = 0, total - 1
         range_h = self.headers.get("Range", "")
@@ -543,8 +579,10 @@ class Handler(BaseHTTPRequestHandler):
         if m and total:
             if m.group(1):
                 start = int(m.group(1))
-            if m.group(2):
-                end = min(int(m.group(2)), total - 1)
+                if m.group(2):
+                    end = min(int(m.group(2)), total - 1)
+            elif m.group(2):  # suffix range: last N bytes
+                start = max(0, total - int(m.group(2)))
             if start > end:
                 return self.send_bytes(416, b"", extra={
                     "Content-Range": f"bytes */{total}"})
@@ -564,6 +602,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "sandbox")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
+        if self.command == "HEAD":
+            return  # headers only; never fetch/decrypt chunks for HEAD
         # prefetch needed chunks in parallel, write in order
         from concurrent.futures import ThreadPoolExecutor
         needed, pos = [], 0
@@ -988,6 +1028,8 @@ class Handler(BaseHTTPRequestHandler):
         if not entry or entry.get("expires", 0) <= time.time():
             return self.send_bytes(404, b"not found", "text/plain")
         if entry.get("folder"):
+            if self.command == "HEAD":
+                return self.send_bytes(200, b"", "application/zip")
             return self._share_folder_zip(entry["folder"])
         self.api_file(int(entry["file_id"]), "download")
 
