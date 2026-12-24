@@ -194,6 +194,10 @@ CREATE INDEX IF NOT EXISTS idx_files_path ON files(path, version);
 CREATE INDEX IF NOT EXISTS idx_files_sha ON files(sha256);
 CREATE INDEX IF NOT EXISTS idx_files_live ON files(deleted_at, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_chunks_sha ON chunks(plain_sha);
+CREATE TABLE IF NOT EXISTS mirror_chunks(
+  plain_sha TEXT PRIMARY KEY, msg_id INTEGER NOT NULL,
+  enc_size INTEGER NOT NULL, copied_at INTEGER NOT NULL,
+  verified INTEGER NOT NULL DEFAULT 0);
 """
 
 
@@ -238,12 +242,15 @@ class Index:
                       self.db.execute("SELECT * FROM chunks")]
             store = [dict(r) for r in
                      self.db.execute("SELECT * FROM chunk_store")]
-        return {"version": 1, "exported_at": int(time.time()),
-                "files": files, "chunks": chunks, "chunk_store": store}
+            mirror = [dict(r) for r in
+                      self.db.execute("SELECT * FROM mirror_chunks")]
+        return {"version": 2, "exported_at": int(time.time()),
+                "files": files, "chunks": chunks, "chunk_store": store,
+                "mirror_chunks": mirror}
 
     def load_manifest(self, m: dict) -> None:
         with self.lock, self.db:
-            for t in ("files", "chunks", "chunk_store"):
+            for t in ("files", "chunks", "chunk_store", "mirror_chunks"):
                 self.db.execute(f"DELETE FROM {t}")
             for r in m["files"]:
                 self.db.execute(
@@ -258,6 +265,11 @@ class Index:
                 self.db.execute("INSERT INTO chunk_store VALUES (?,?,?,?)",
                                 (r["plain_sha"], r["msg_id"], r["enc_size"],
                                  r["uploaded_at"]))
+            for r in m.get("mirror_chunks", []):  # v1 manifests lack it
+                self.db.execute(
+                    "INSERT INTO mirror_chunks VALUES (?,?,?,?,?)",
+                    (r["plain_sha"], r["msg_id"], r["enc_size"],
+                     r["copied_at"], r["verified"]))
 
 
 # ---------------------------------------------------------------- backends
@@ -298,12 +310,19 @@ class TelegramBackend:
     behind each other. part_size 512KB cuts a 16MiB chunk from 128
     sequential requests to 32."""
 
-    def __init__(self, vault: Vault, pace_seconds: float = 0.7):
+    def __init__(self, vault: Vault, pace_seconds: float = 0.7,
+                 secrets_override: dict | None = None,
+                 pace_jitter: float = 0.0, caps: dict | None = None,
+                 label: str = "RafiDrive Kali"):
         import asyncio
         import threading
         self.vault = vault
         self.pace = pace_seconds
-        self.channel_id = vault.secrets.get("channel_id")
+        self.pace_jitter = pace_jitter
+        self.label = label
+        self._secrets = secrets_override or vault.secrets
+        self._caps = caps or {}
+        self.channel_id = self._secrets.get("channel_id")
         self.client = None
         self._channel_entity = None
         self._last_send = 0.0
@@ -322,10 +341,10 @@ class TelegramBackend:
         # are env-tunable so Kali can A/B them without a code edit:
         #   RAFIDRIVE_TG_UP_PARTS / RAFIDRIVE_TG_DOWN_PARTS (default 32)
         #   RAFIDRIVE_TG_UP_CHUNKS / RAFIDRIVE_TG_DOWN_CHUNKS (8 / 6)
-        self._up_parts = max(4, int(os.environ.get(
-            "RAFIDRIVE_TG_UP_PARTS", "32")))
-        self._down_parts = max(4, int(os.environ.get(
-            "RAFIDRIVE_TG_DOWN_PARTS", "32")))
+        self._up_parts = max(1, int(self._caps.get("up_parts") or
+            os.environ.get("RAFIDRIVE_TG_UP_PARTS", "32")))
+        self._down_parts = max(1, int(self._caps.get("down_parts") or
+            os.environ.get("RAFIDRIVE_TG_DOWN_PARTS", "32")))
         self._up_part_sem = None
         self._down_part_sem = None
         # msg_id -> (fetched_at, doc_id, access_hash, file_reference,
@@ -348,21 +367,24 @@ class TelegramBackend:
         from telethon import TelegramClient
         from telethon.sessions import StringSession
         from telethon.tl.types import PeerChannel
-        s = self.vault.secrets
+        s = self._secrets
         self.client = TelegramClient(
             StringSession(s.get("session") or None),
             int(s["api_id"]), s["api_hash"],
-            device_model="RafiDrive Kali", system_version="Linux",
-            app_version="1.0")
+            device_model=self.label, system_version="Linux",
+            app_version="1.0",
+            flood_sleep_threshold=0)  # surface FloodWait, never auto-hammer
         await self.client.connect()
         if not await self.client.is_user_authorized():
             raise SystemExit("مو مسجل دخول — شغّل: rafidrive login")
         self._channel_entity = await self.client.get_entity(
             PeerChannel(int(self.channel_id)))
-        self._up_sem = asyncio.Semaphore(max(1, int(os.environ.get(
-            "RAFIDRIVE_TG_UP_CHUNKS", "8"))))
-        self._down_sem = asyncio.Semaphore(max(1, int(os.environ.get(
-            "RAFIDRIVE_TG_DOWN_CHUNKS", "6"))))
+        self._up_sem = asyncio.Semaphore(max(1, int(
+            self._caps.get("up_chunks") or
+            os.environ.get("RAFIDRIVE_TG_UP_CHUNKS", "8"))))
+        self._down_sem = asyncio.Semaphore(max(1, int(
+            self._caps.get("down_chunks") or
+            os.environ.get("RAFIDRIVE_TG_DOWN_CHUNKS", "6"))))
         self._up_part_sem = asyncio.Semaphore(self._up_parts)
         self._down_part_sem = asyncio.Semaphore(self._down_parts)
         self._send_lock = asyncio.Lock()
@@ -370,7 +392,9 @@ class TelegramBackend:
     async def _pace(self):
         import asyncio
         async with self._send_lock:
-            wait = self.pace - (time.time() - self._last_send)
+            gap = self.pace + (secrets.randbelow(1000) / 1000.0
+                               * self.pace_jitter)
+            wait = gap - (time.time() - self._last_send)
             if wait > 0:
                 await asyncio.sleep(wait)
             self._last_send = time.time()
@@ -395,6 +419,8 @@ class TelegramBackend:
                             file_id, i, len(parts), data))
                         return
                     except FloodWaitError as e:
+                        if e.seconds > 120:
+                            raise
                         await asyncio.sleep(e.seconds + 5)
 
         async with self._up_sem:
@@ -409,6 +435,8 @@ class TelegramBackend:
                         file_name=name, force_document=True)
                     return msg.id
                 except FloodWaitError as e:
+                    if e.seconds > 120:
+                        raise
                     print(f"تيليجرام طلب انتظار {e.seconds} ثانية — ننتظر",
                           file=sys.stderr)
                     await asyncio.sleep(e.seconds + 5)
@@ -576,6 +604,72 @@ class Drive:
         m = json.loads(plain)
         self.index.load_manifest(m)
         return True
+
+
+    # -- second copy (mirror on a second account, gentle by design)
+    def mirror_pending(self, limit: int = 1) -> list:
+        """Verified live chunks not yet copied+verified on mirror,
+        oldest file first. Deleted files are not mirrored."""
+        with self.index.lock:
+            return self.index.db.execute(
+                "SELECT c.plain_sha, cs.msg_id, cs.enc_size FROM chunks c "
+                "JOIN files f ON f.id=c.file_id AND f.verified=1 "
+                "AND f.deleted_at IS NULL "
+                "JOIN chunk_store cs ON cs.plain_sha=c.plain_sha "
+                "LEFT JOIN mirror_chunks m ON m.plain_sha=c.plain_sha "
+                "AND m.verified=1 WHERE m.plain_sha IS NULL "
+                "GROUP BY c.plain_sha ORDER BY MIN(f.created_at), c.idx "
+                "LIMIT ?", (limit,)).fetchall()
+
+    def mirror_copy_chunk(self, mirror_backend, plain_sha: str) -> int:
+        """Copy one encrypted blob primary->mirror, then re-download
+        from mirror and hash-verify before recording verified=1.
+        Same ciphertext, same keys: mirror alone + manifest + master
+        key recovers everything."""
+        with self.index.lock:
+            row = self.index.db.execute(
+                "SELECT msg_id FROM chunk_store WHERE plain_sha=?",
+                (plain_sha,)).fetchone()
+        if not row:
+            raise ValueError("قطعة مفقودة من الأساسي")
+        blob = self.backend.download(row["msg_id"])
+        decrypt_chunk(self.vault.master, blob, plain_sha)  # sanity
+        msg_id = mirror_backend.upload(
+            blob, secrets.token_hex(16) + ".bin")
+        back = mirror_backend.download(msg_id)
+        decrypt_chunk(self.vault.master, back, plain_sha)
+        with self.index.lock, self.index.db:
+            self.index.db.execute(
+                "INSERT OR REPLACE INTO mirror_chunks VALUES (?,?,?,?,1)",
+                (plain_sha, msg_id, len(blob), int(time.time())))
+        return len(blob)
+
+    def mirror_status(self) -> dict:
+        with self.index.lock:
+            q = lambda sql: self.index.db.execute(sql).fetchone()[0]
+            total = q("SELECT COUNT(DISTINCT c.plain_sha) FROM chunks c "
+                      "JOIN files f ON f.id=c.file_id AND f.verified=1 "
+                      "AND f.deleted_at IS NULL")
+            done = q("SELECT COUNT(*) FROM mirror_chunks WHERE verified=1")
+            files_total = q("SELECT COUNT(*) FROM files WHERE verified=1 "
+                            "AND deleted_at IS NULL")
+            files_done = q(
+                "SELECT COUNT(*) FROM files f WHERE f.verified=1 "
+                "AND f.deleted_at IS NULL AND NOT EXISTS ("
+                "SELECT 1 FROM chunks c LEFT JOIN mirror_chunks m "
+                "ON m.plain_sha=c.plain_sha AND m.verified=1 "
+                "WHERE c.file_id=f.id AND m.plain_sha IS NULL)")
+        return {"chunks_done": done, "chunks_total": total,
+                "files_done": files_done, "files_total": files_total}
+
+    def file_mirrored(self, file_id: int) -> bool:
+        with self.index.lock:
+            n = self.index.db.execute(
+                "SELECT COUNT(*) FROM chunks c LEFT JOIN mirror_chunks m "
+                "ON m.plain_sha=c.plain_sha AND m.verified=1 "
+                "WHERE c.file_id=? AND m.plain_sha IS NULL",
+                (file_id,)).fetchone()[0]
+        return n == 0
 
     # -- put / get
     def put(self, local: Path, remote_path: str, verify: bool = True,
@@ -942,6 +1036,151 @@ class Drive:
         return {"ok": ok, "bad": bad}
 
 
+
+# ---------------------------------------------------------------- mirror
+class MirrorWorker:
+    """Second-copy worker, deliberately slow to protect the mirror
+    account (Rafraf): one chunk at a time, long jittered gaps between
+    messages, a daily byte cap, and automatic long pauses on any
+    danger signal. State persists in mirror-state.json so pauses and
+    the daily cap survive restarts; progress itself lives in the
+    mirror_chunks table, so a restart simply resumes the scan.
+    Env: RAFIDRIVE_MIRROR_GAP (s, default 20), _JITTER (20),
+    _DAILY_BYTES (default 3 GiB), _ENABLED (0 disables)."""
+
+    def __init__(self, drive: Drive, mirror_backend, home: Path):
+        self.drive = drive
+        self.backend = mirror_backend
+        self.state_path = home / "mirror-state.json"
+        self.gap = float(os.environ.get("RAFIDRIVE_MIRROR_GAP", "20"))
+        self.jitter = float(os.environ.get("RAFIDRIVE_MIRROR_JITTER", "20"))
+        self.daily_cap = int(os.environ.get(
+            "RAFIDRIVE_MIRROR_DAILY_BYTES", str(3 * 1024 ** 3)))
+        self.state = {"pause_until": 0, "day": "", "bytes_today": 0,
+                      "last_error": "", "copied_total": 0,
+                      "stopped_forever": False}
+        try:
+            self.state.update(json.loads(self.state_path.read_text()))
+        except Exception:
+            pass
+        self._stop = threading.Event()
+
+    def _save(self):
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state))
+        os.chmod(tmp, 0o600)
+        tmp.replace(self.state_path)
+
+    def _danger_pause(self, exc: Exception) -> float | None:
+        """Seconds to pause for a danger signal, None = ordinary
+        error (short backoff). Auth/session errors stop forever:
+        retrying a duplicated/dead session only makes it worse."""
+        name = type(exc).__name__
+        if name in ("AuthKeyDuplicatedError", "AuthKeyUnregisteredError",
+                    "SessionRevokedError", "UserDeactivatedBanError",
+                    "PhoneNumberBannedError"):
+            self.state["stopped_forever"] = True
+            return None
+        if name in ("PeerFloodError", "FloodPremiumWaitError"):
+            return 24 * 3600
+        secs = getattr(exc, "seconds", None)
+        if name == "FloodWaitError" and secs:
+            return max(secs * 4, 3600)  # wait 4x what Telegram asked
+        if name in ("SlowModeWaitError",):
+            return max((secs or 60) * 4, 900)
+        return None
+
+    def status(self) -> dict:
+        st = self.drive.mirror_status()
+        st.update({"enabled": True,
+                   "paused_until": int(self.state["pause_until"]),
+                   "bytes_today": self.state["bytes_today"],
+                   "daily_cap": self.daily_cap,
+                   "last_error": self.state["last_error"],
+                   "stopped": bool(self.state["stopped_forever"])})
+        return st
+
+    def run_forever(self):
+        import datetime
+        backoff = 60
+        while not self._stop.is_set():
+            try:
+                if self.state["stopped_forever"]:
+                    return
+                now = time.time()
+                if now < self.state["pause_until"]:
+                    self._stop.wait(min(300, self.state["pause_until"] - now))
+                    continue
+                today = datetime.date.today().isoformat()
+                if self.state["day"] != today:
+                    self.state.update(day=today, bytes_today=0)
+                    self._save()
+                if self.state["bytes_today"] >= self.daily_cap:
+                    self._stop.wait(1800)  # resume tomorrow, quietly
+                    continue
+                pending = self.drive.mirror_pending(limit=1)
+                if not pending:
+                    self._stop.wait(120)  # idle scan for new verified files
+                    continue
+                sha = pending[0]["plain_sha"]
+                n = self.drive.mirror_copy_chunk(self.backend, sha)
+                self.state["bytes_today"] += n
+                self.state["copied_total"] += 1
+                self.state["last_error"] = ""
+                self._save()
+                backoff = 60
+                # manifest to mirror hourly-ish: after every ~50 chunks
+                if self.state["copied_total"] % 50 == 0:
+                    try:
+                        raw = json.dumps(self.drive.index.manifest(),
+                                         separators=(",", ":")).encode()
+                        payload = b"Z1" + zlib.compress(raw, 6) \
+                            if len(raw) > 256 * 1024 else raw
+                        self.backend.set_manifest(
+                            MAGIC + _seal(self.drive.vault.master, payload,
+                                          b"rafidrive-manifest-v1"))
+                    except Exception:
+                        pass
+                gap = self.gap + secrets.randbelow(1000) / 1000.0 * self.jitter
+                self._stop.wait(gap)
+            except Exception as e:
+                pause = self._danger_pause(e)
+                self.state["last_error"] = f"{type(e).__name__}: {e}"[:200]
+                if pause:
+                    self.state["pause_until"] = time.time() + pause
+                self._save()
+                print(f"mirror: {self.state['last_error']}", file=sys.stderr)
+                if self.state["stopped_forever"]:
+                    return
+                self._stop.wait(pause and 60 or backoff)
+                backoff = min(backoff * 2, 1800)
+
+    def start(self):
+        t = threading.Thread(target=self.run_forever, daemon=True,
+                             name="mirror")
+        t.start()
+        return t
+
+
+def mirror_backend_from_secrets(vault: Vault):
+    """Mirror TelegramBackend from vault secrets mirror_* keys, or
+    None when not set up. Caps are minimal on purpose: 1 chunk,
+    4 parts each way, 25s+jitter message pace."""
+    s = vault.secrets
+    if not s.get("mirror_session") or not s.get("mirror_channel_id"):
+        return None
+    if os.environ.get("RAFIDRIVE_MIRROR_ENABLED", "1") == "0":
+        return None
+    override = {"session": s["mirror_session"],
+                "api_id": s.get("mirror_api_id") or s["api_id"],
+                "api_hash": s.get("mirror_api_hash") or s["api_hash"],
+                "channel_id": s["mirror_channel_id"]}
+    return TelegramBackend(
+        vault, pace_seconds=25.0, pace_jitter=20.0,
+        secrets_override=override, label="RafiDrive Second Copy",
+        caps={"up_chunks": 1, "down_chunks": 1,
+              "up_parts": 4, "down_parts": 4}).connect()
+
 # ---------------------------------------------------------------- cli
 def home_dir() -> Path:
     return Path(os.environ.get("RAFIDRIVE_HOME",
@@ -1044,6 +1283,7 @@ def main(argv=None):
     sub.add_parser("verify")
     sub.add_parser("pull-manifest")
     sub.add_parser("status")
+    sub.add_parser("mirror-status")
     args = ap.parse_args(argv)
     home = home_dir()
 
@@ -1082,6 +1322,8 @@ def main(argv=None):
     elif args.cmd == "pull-manifest":
         print("استرجع الفهرس من القناة ✓" if drive.pull_manifest()
               else "ما لكيت فهرس بالقناة")
+    elif args.cmd == "mirror-status":
+        print(json.dumps(drive.mirror_status(), ensure_ascii=False))
     elif args.cmd == "status":
         files = drive.ls()
         total = sum(r["size"] for r in files)

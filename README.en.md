@@ -24,6 +24,18 @@ sees encrypted chunks with random names: no content, no file names, no folders.
 > **Secondary account only, second copy only.** Never make RafiDrive your
 > only copy — a banned or lost account takes the vault with it.
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/01-gallery.png" width="260" alt="Gallery">
+  <img src="docs/screenshots/02-upload.png" width="260" alt="Background upload">
+  <img src="docs/screenshots/03-details.png" width="260" alt="Verified file details">
+</p>
+
+Marketing shots drawn programmatically with demo data only
+([`scripts/generate_screenshots.py`](scripts/generate_screenshots.py)) —
+no real photos or real file names, ever.
+
 ## Contents
 
 - [What it does](#what-it-does)
@@ -183,6 +195,16 @@ the app, lock the screen, and it finishes on its own. Full gallery,
 auto-backup of new items, biometric lock, and Live Activity.
 
 Source and builds: [Rafi918/rafidrive-ios](https://github.com/Rafi918/rafidrive-ios)
+
+## Second copy on a second account
+
+Every verified chunk is copied in the background to a private channel
+on a second Telegram account, same encryption, hash-verified after
+copying. Copying is deliberately gentle to protect that account: one
+chunk at a time, long jittered gaps between messages, a daily cap, and
+automatic long pauses on any Telegram restriction signal. Per-file
+state (`mirrored`) and totals in `/api/app/stats`; resumes by itself
+after restarts. One-time setup via `mirror_setup.py` on the host.
 
 ## Honest limits
 

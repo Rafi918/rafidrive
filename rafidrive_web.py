@@ -35,7 +35,8 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from rafidrive import Drive, LocalBackend, TelegramBackend, Vault, decrypt_chunk
+from rafidrive import (Drive, LocalBackend, MirrorWorker, TelegramBackend,
+                       Vault, decrypt_chunk, mirror_backend_from_secrets)
 
 HOME = Path(os.environ.get("RAFIDRIVE_HOME", Path.home() / ".config/rafidrive"))
 PIN_HASH = os.environ.get("RAFIDRIVE_PIN_SHA256", "")
@@ -146,6 +147,82 @@ def kind_of(path: str) -> str:
     return "photo" if ext in IMAGE_EXT else "video" if ext in VIDEO_EXT else "file"
 
 
+def _valid_gps(lat, lon):
+    """(lat, lon) rounded for storage, or None when implausible.
+    (0, 0) is rejected: cameras write it for 'no fix', and a pin in
+    the Gulf of Guinea helps nobody."""
+    try:
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    if lat == 0 and lon == 0:
+        return None
+    return round(lat, 7), round(lon, 7)
+
+
+def _dms_to_degrees(dms, ref, positive: str, negative: str):
+    """EXIF GPS coordinate: (degrees, minutes, seconds) rationals
+    plus a hemisphere ref ('N'/'S' or 'E'/'W', sometimes bytes)."""
+    try:
+        deg, minutes, seconds = (float(v) for v in dms)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(ref, bytes):
+        ref = ref.decode("ascii", "ignore")
+    ref = str(ref or "").strip("\x00 ").upper()[:1]
+    if ref not in (positive, negative):
+        return None
+    value = deg + minutes / 60 + seconds / 3600
+    return -value if ref == negative else value
+
+
+def extract_gps(local: Path):
+    """(lat, lon) from a local original, or None. Pillow EXIF GPS
+    IFD first (JPEG/PNG/WebP/TIFF — no new dependency); when Pillow
+    cannot even open the file (HEIC without pillow-heif, MOV/MP4
+    video), fall back to ffprobe's location tag (ISO 6709, the
+    com.apple.quicktime.location.ISO6709 form iPhones write).
+    A file Pillow opens but has no GPS IFD truly has no location,
+    so no ffprobe subprocess is spent on it."""
+    pillow_opened = False
+    try:
+        from PIL import Image
+        with Image.open(local) as im:
+            pillow_opened = True
+            gps = im.getexif().get_ifd(0x8825)  # GPSInfo IFD
+        if gps:
+            lat = _dms_to_degrees(gps.get(2), gps.get(1), "N", "S")
+            lon = _dms_to_degrees(gps.get(4), gps.get(3), "E", "W")
+            if lat is not None and lon is not None:
+                return _valid_gps(lat, lon)
+    except Exception:
+        pass
+    if pillow_opened:
+        return None
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json",
+             "-show_format", "-show_streams", str(local)],
+            capture_output=True, text=True, timeout=30)
+        data = json.loads(probe.stdout or "{}")
+        tag_sets = [data.get("format", {}).get("tags", {})]
+        tag_sets += [s.get("tags", {}) for s in data.get("streams", [])]
+        for tags in tag_sets:
+            for key, value in tags.items():
+                if "location" not in key.lower():
+                    continue
+                # ISO 6709: +33.3100+044.4000+038.000/ (alt optional)
+                m = re.match(r"([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)",
+                             str(value).strip())
+                if m:
+                    return _valid_gps(m.group(1), m.group(2))
+    except Exception:
+        pass
+    return None
+
+
 # ------------------------------------------------------------------ state
 class State:
     def __init__(self):
@@ -166,6 +243,17 @@ class State:
                                "RAFIDRIVE_MANIFEST_DEBOUNCE", "8")))
         self.lock = threading.Lock()
         self.jobs: dict[str, dict] = {}
+        # Second copy on the mirror account (Rafraf): gentle worker,
+        # only when mirror secrets exist. Failure to connect must
+        # never take the gallery down.
+        self.mirror = None
+        try:
+            mb = mirror_backend_from_secrets(self.vault)
+            if mb is not None:
+                self.mirror = MirrorWorker(self.drive, mb, HOME)
+                self.mirror.start()
+        except Exception as e:
+            print(f"mirror disabled: {type(e).__name__}", file=sys.stderr)
         self.meta_db = sqlite3.connect(HOME / "media.sqlite",
                                        check_same_thread=False, timeout=30)
         self.meta_db.execute("PRAGMA journal_mode=WAL")
@@ -173,7 +261,18 @@ class State:
         self.meta_db.execute("PRAGMA busy_timeout=30000")
         self.meta_db.execute(
             "CREATE TABLE IF NOT EXISTS media(sha256 TEXT PRIMARY KEY,"
-            "kind TEXT,w INTEGER,h INTEGER,duration REAL,thumb INTEGER)")
+            "kind TEXT,w INTEGER,h INTEGER,duration REAL,thumb INTEGER,"
+            "lat REAL,lon REAL,gps_checked INTEGER)")
+        # Map columns for libraries created before GPS existed.
+        # gps_checked separates 'checked, no location' from 'never
+        # looked', so the optional backfill runs each file once.
+        cols = {r[1] for r in self.meta_db.execute(
+            "PRAGMA table_info(media)")}
+        for col, decl in (("lat", "REAL"), ("lon", "REAL"),
+                          ("gps_checked", "INTEGER")):
+            if col not in cols:
+                self.meta_db.execute(
+                    f"ALTER TABLE media ADD COLUMN {col} {decl}")
         self.meta_db.commit()
         for suffix in ("", "-wal", "-shm"):
             p = HOME / f"media.sqlite{suffix}"
@@ -276,7 +375,14 @@ class State:
         derive smaller tiers from it. Photos get 480/960/1600,
         videos a 480/960 poster. Also refreshes the media row."""
         info = {"kind": kind, "w": None, "h": None, "duration": None,
-                "thumb": 0}
+                "thumb": 0, "lat": None, "lon": None}
+        # GPS from the original while it is still local (staged
+        # upload or backfill assembly) — the encrypted chunks on
+        # Telegram are never re-read for this on the upload path.
+        if kind in ("photo", "video"):
+            gps = extract_gps(local)
+            if gps:
+                info["lat"], info["lon"] = gps
         try:
             if kind == "photo":
                 self._photo_previews(local, sha, info)
@@ -286,10 +392,24 @@ class State:
             print(f"preview failed {sha[:8]}: {e}", file=sys.stderr)
         info["thumb"] = 1 if self.preview_path(sha).exists() else 0
         with self.lock:
+            # Upsert, never REPLACE: a re-run that fails to decode
+            # (or finds no GPS this time) must not wipe dimensions
+            # or coordinates an earlier run already stored.
             self.meta_db.execute(
-                "INSERT OR REPLACE INTO media VALUES (?,?,?,?,?,?)",
+                "INSERT INTO media(sha256,kind,w,h,duration,thumb,"
+                "lat,lon,gps_checked) VALUES (?,?,?,?,?,?,?,?,1) "
+                "ON CONFLICT(sha256) DO UPDATE SET "
+                "kind=excluded.kind,"
+                "w=COALESCE(excluded.w,media.w),"
+                "h=COALESCE(excluded.h,media.h),"
+                "duration=COALESCE(excluded.duration,media.duration),"
+                "thumb=excluded.thumb,"
+                "lat=COALESCE(excluded.lat,media.lat),"
+                "lon=COALESCE(excluded.lon,media.lon),"
+                "gps_checked=1",
                 (sha, info["kind"], info["w"], info["h"],
-                 info["duration"], info["thumb"]))
+                 info["duration"], info["thumb"],
+                 info["lat"], info["lon"]))
             self.meta_db.commit()
         return info
 
@@ -382,6 +502,21 @@ class State:
         finally:
             tmp.unlink(missing_ok=True)
 
+    def _assemble_original(self, row: dict, tmp: Path):
+        """Decrypt-assemble a stored original to a local temp file
+        (chunk cache first, Telegram if cold). Caller deletes it.
+        Shared by preview backfill and GPS backfill."""
+        with self.drive.index.lock:
+            chunks = self.drive.index.db.execute(
+                "SELECT * FROM chunks WHERE file_id=? "
+                "ORDER BY idx", (row["id"],)).fetchall()
+        with open(tmp, "wb") as out:
+            for c in chunks:
+                src = self.chunk_path(c["plain_sha"], c["plain_size"])
+                with open(src, "rb") as fh:
+                    shutil.copyfileobj(fh, out, 1024 * 1024)
+        os.chmod(tmp, 0o600)
+
     def ensure_preview(self, row: dict, width: int) -> Path | None:
         """Preview file for a tier, generating it if missing.
         New uploads already have every tier; this is the backfill
@@ -400,17 +535,7 @@ class State:
                     return want
                 tmp = STAGING / f"preview-{secrets.token_hex(8)}.src"
                 try:
-                    with self.drive.index.lock:
-                        chunks = self.drive.index.db.execute(
-                            "SELECT * FROM chunks WHERE file_id=? "
-                            "ORDER BY idx", (row["id"],)).fetchall()
-                    with open(tmp, "wb") as out:
-                        for c in chunks:
-                            src = self.chunk_path(c["plain_sha"],
-                                                  c["plain_size"])
-                            with open(src, "rb") as fh:
-                                shutil.copyfileobj(fh, out, 1024 * 1024)
-                    os.chmod(tmp, 0o600)
+                    self._assemble_original(row, tmp)
                     self.make_previews(tmp, sha, kind)
                 except Exception as e:
                     print(f"preview backfill {sha[:8]}: {e}",
@@ -428,7 +553,7 @@ class State:
     def media_info(self, sha: str, path: str) -> dict:
         return self.media_infos([sha]).get(sha) or {
             "kind": kind_of(path), "w": None, "h": None,
-            "duration": None, "thumb": False}
+            "duration": None, "thumb": False, "lat": None, "lon": None}
 
     def media_infos(self, shas) -> dict:
         """Batch media lookup: one query for a whole listing page
@@ -440,11 +565,13 @@ class State:
             marks = ",".join("?" * len(part))
             with self.lock:
                 rows = self.meta_db.execute(
-                    "SELECT sha256,kind,w,h,duration,thumb FROM media "
-                    f"WHERE sha256 IN ({marks})", part).fetchall()
+                    "SELECT sha256,kind,w,h,duration,thumb,lat,lon "
+                    f"FROM media WHERE sha256 IN ({marks})",
+                    part).fetchall()
             for r in rows:
                 out[r[0]] = {"kind": r[1], "w": r[2], "h": r[3],
-                             "duration": r[4], "thumb": bool(r[5])}
+                             "duration": r[4], "thumb": bool(r[5]),
+                             "lat": r[6], "lon": r[7]}
         return out
 
     # ---- listing fingerprint / cache
@@ -465,7 +592,11 @@ class State:
             m = self.meta_db.execute(
                 "SELECT COUNT(*), COALESCE(SUM(thumb),0),"
                 " COALESCE(SUM(COALESCE(w,0)+COALESCE(h,0)),0),"
-                " COALESCE(SUM(COALESCE(duration,0)),0) FROM media"
+                " COALESCE(SUM(COALESCE(duration,0)),0),"
+                " COALESCE(SUM(lat IS NOT NULL),0),"
+                " COALESCE(SUM(COALESCE(lat,0)),0),"
+                " COALESCE(SUM(COALESCE(lon,0)),0),"
+                " COALESCE(SUM(COALESCE(gps_checked,0)),0) FROM media"
             ).fetchone()
         return (tuple(f), tuple(m))
 
@@ -641,6 +772,57 @@ class State:
                     self.preview_path(row["sha256"], 1600).exists():
                 self.ensure_preview(row, 1600)
                 time.sleep(1)
+
+    def backfill_gps(self):
+        """Opt-in (RAFIDRIVE_BACKFILL_GPS=1): extract GPS for the
+        existing library in the background, paced so Telegram is
+        not hammered. Each original is assembled once, checked,
+        and marked gps_checked — checked-with-no-location files
+        are never downloaded again, so leaving the flag on across
+        restarts costs one aggregate scan. New uploads get GPS at
+        upload time and never reach this path. Size caps match
+        preview backfill for photos; videos cap higher but still
+        bounded (a multi-GB original is not worth a map pin)."""
+        with self.drive.index.lock:
+            rows = [dict(r) for r in self.drive.index.db.execute(
+                "SELECT f.* FROM files f JOIN (SELECT path,"
+                " MAX(version) v FROM files GROUP BY path) m"
+                " ON f.path=m.path AND f.version=m.v"
+                " WHERE f.deleted_at IS NULL")]
+        with self.lock:
+            checked = {r[0] for r in self.meta_db.execute(
+                "SELECT sha256 FROM media WHERE gps_checked=1")}
+        seen = set()
+        for row in rows:
+            sha, kind = row["sha256"], kind_of(row["path"])
+            if sha in checked or sha in seen:
+                continue
+            seen.add(sha)
+            cap = 128 * 1024**2 if kind == "photo" else 256 * 1024**2
+            if kind not in ("photo", "video") or row["size"] > cap:
+                continue
+            tmp = STAGING / f"gps-{secrets.token_hex(8)}.src"
+            try:
+                with self._preview_lock(sha):
+                    self._assemble_original(row, tmp)
+                    gps = extract_gps(tmp)
+                lat, lon = gps if gps else (None, None)
+                thumb = 1 if self.preview_path(sha).exists() else 0
+                with self.lock:
+                    self.meta_db.execute(
+                        "INSERT INTO media(sha256,kind,thumb,lat,lon,"
+                        "gps_checked) VALUES (?,?,?,?,?,1) "
+                        "ON CONFLICT(sha256) DO UPDATE SET "
+                        "lat=COALESCE(excluded.lat,media.lat),"
+                        "lon=COALESCE(excluded.lon,media.lon),"
+                        "gps_checked=1",
+                        (sha, kind, thumb, lat, lon))
+                    self.meta_db.commit()
+            except Exception as e:
+                print(f"gps backfill {sha[:8]}: {e}", file=sys.stderr)
+            finally:
+                tmp.unlink(missing_ok=True)
+            time.sleep(1)
 
 STATE: State | None = None
 
@@ -855,6 +1037,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_app_upload_status(q)
         if path == "/api/app/files":
             return self.api_app_files(q)
+        if path == "/api/app/map":
+            return self.api_app_map(q)
         m = re.match(r"^/api/app/file/(\d+)/(thumb|content|download)$", path)
         if m:
             return self.api_app_file(int(m.group(1)), m.group(2), q)
@@ -1085,6 +1269,8 @@ class Handler(BaseHTTPRequestHandler):
                 if "/" in row["path"] else "",
                 "size": row["size"], "version": row["version"],
                 "verified": bool(row["verified"]),
+                "mirrored": STATE.drive.file_mirrored(row["id"])
+                if STATE.mirror else False,
                 "created_at": row["created_at"], **info}
 
     def _listing_response(self, key, build):
@@ -1172,7 +1358,8 @@ class Handler(BaseHTTPRequestHandler):
             for r in rows:
                 info = infos.get(r["sha256"]) or {
                     "kind": kind_of(r["path"]), "w": None, "h": None,
-                    "duration": None, "thumb": False}
+                    "duration": None, "thumb": False,
+                    "lat": None, "lon": None}
                 out.append(self.file_obj(r, info))
             next_offset = offset + len(out) if limit is not None \
                 and offset + len(out) < total else None
@@ -1201,7 +1388,8 @@ class Handler(BaseHTTPRequestHandler):
             infos = STATE.media_infos([r["sha256"] for r in rows])
             out = [self.file_obj(r, infos.get(r["sha256"]) or {
                 "kind": kind_of(r["path"]), "w": None, "h": None,
-                "duration": None, "thumb": False}) for r in rows]
+                "duration": None, "thumb": False,
+                    "lat": None, "lon": None}) for r in rows]
             next_offset = offset + len(out) if limit is not None \
                 and offset + len(out) < total else None
             return {"files": out, "total": total, "limit": limit,
@@ -1224,7 +1412,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {
             "files": row[0], "bytes": row[1], "photo": row[2],
             "video": row[3], "file": row[4],
-            "telegram": bool(STATE.vault.secrets.get("channel_id"))})
+            "telegram": bool(STATE.vault.secrets.get("channel_id")),
+            "mirror": STATE.mirror.status() if STATE.mirror
+            else {"enabled": False}})
 
     # ---------- file content
     def api_file(self, file_id: int, what: str, q=None,
@@ -1746,6 +1936,50 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.api_files(q)
 
+    def api_app_map(self, q):
+        """Files that carry GPS coordinates, app-token lane for the
+        in-app map. Same file objects as /api/app/files (lat/lon
+        included), latest version only, trash excluded. The media
+        table lives in its own sqlite file, so coordinates are
+        joined in Python: one indexed lookup of located hashes,
+        then batched IN queries against the index."""
+        if self._require_app_token() is None:
+            return
+        limit, offset = self._page_params(q)
+        limit = min(limit or 10000, 10000)
+        key = ("map", limit, offset)
+
+        def build():
+            with STATE.lock:
+                located = [r[0] for r in STATE.meta_db.execute(
+                    "SELECT sha256 FROM media WHERE lat IS NOT NULL "
+                    "AND lon IS NOT NULL")]
+            rows = []
+            for i in range(0, len(located), 500):
+                part = located[i:i + 500]
+                marks = ",".join("?" * len(part))
+                with STATE.drive.index.lock:
+                    rows += [dict(r) for r in
+                             STATE.drive.index.db.execute(
+                                 "SELECT f.* FROM files f JOIN "
+                                 "(SELECT path, MAX(version) v FROM "
+                                 "files GROUP BY path) m "
+                                 "ON f.path=m.path AND f.version=m.v "
+                                 "WHERE f.deleted_at IS NULL "
+                                 f"AND f.sha256 IN ({marks})", part)]
+            rows.sort(key=lambda r: (r["created_at"], r["id"]),
+                      reverse=True)
+            total = len(rows)
+            page = rows[offset:offset + limit]
+            infos = STATE.media_infos([r["sha256"] for r in page])
+            out = [self.file_obj(r, infos.get(r["sha256"]))
+                   for r in page]
+            next_offset = offset + len(out) \
+                if offset + len(out) < total else None
+            return {"files": out, "total": total, "limit": limit,
+                    "offset": offset, "next_offset": next_offset}
+        self._listing_response(key, build)
+
     def api_app_file(self, file_id: int, what: str, q=None):
         # thumb[?w=] / content (Range) / download, app-token lane.
         if self._require_app_token() is None:
@@ -2125,6 +2359,9 @@ def main():
     threading.Thread(target=resume_staging, daemon=True).start()
     if os.environ.get("RAFIDRIVE_BACKFILL_PREVIEWS"):
         threading.Thread(target=STATE.backfill_previews,
+                         daemon=True).start()
+    if os.environ.get("RAFIDRIVE_BACKFILL_GPS"):
+        threading.Thread(target=STATE.backfill_gps,
                          daemon=True).start()
     ThreadingHTTPServer.request_queue_size = 128
     ThreadingHTTPServer.daemon_threads = True
