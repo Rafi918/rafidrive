@@ -178,14 +178,106 @@ def _dms_to_degrees(dms, ref, positive: str, negative: str):
     return -value if ref == negative else value
 
 
+def _tiff_gps(buf, base: int):
+    """GPS from a TIFF header at buf[base:] (the payload after an
+    'Exif\\0\\0' marker). Minimal read-only IFD walk: IFD0 ->
+    GPSInfo pointer (0x8825) -> GPS IFD tags 1-4. Every offset is
+    bounds-checked; any inconsistency returns None."""
+    import struct
+    try:
+        order = bytes(buf[base:base + 2])
+        fmt = "<" if order == b"II" else ">" if order == b"MM" else None
+        if fmt is None:
+            return None
+
+        def u16(off):
+            return struct.unpack_from(fmt + "H", buf, base + off)[0]
+
+        def u32(off):
+            return struct.unpack_from(fmt + "I", buf, base + off)[0]
+
+        if u16(2) != 42:
+            return None
+
+        def entries(ifd_off):
+            out = {}
+            for i in range(u16(ifd_off)):
+                at = ifd_off + 2 + i * 12
+                out[u16(at)] = (u16(at + 2), u32(at + 4), at + 8)
+            return out
+
+        def ascii_value(entry):
+            typ, count, at = entry
+            if typ != 2 or count == 0 or count > 64:
+                return None
+            raw = bytes(buf[base + at:base + at + count]) \
+                if count <= 4 else bytes(
+                    buf[base + u32(at):base + u32(at) + count])
+            return raw.decode("ascii", "ignore")
+
+        def rationals(entry):
+            typ, count, at = entry
+            if typ != 5 or count != 3:
+                return None
+            off = u32(at)
+            vals = []
+            for i in range(3):
+                num, den = u32(off + i * 8), u32(off + i * 8 + 4)
+                vals.append(num / den if den else 0.0)
+            return vals
+
+        gps_ptr = entries(u32(4)).get(0x8825)
+        if gps_ptr is None:
+            return None
+        gps = entries(u32(gps_ptr[2]))
+        lat = _dms_to_degrees(rationals(gps[2]), ascii_value(gps[1]),
+                              "N", "S")
+        lon = _dms_to_degrees(rationals(gps[4]), ascii_value(gps[3]),
+                              "E", "W")
+        if lat is None or lon is None:
+            return None
+        return _valid_gps(lat, lon)
+    except Exception:
+        return None
+
+
+def _gps_from_embedded_exif(local: Path):
+    """Scan for an embedded 'Exif\\0\\0' TIFF blob. This is how
+    HEIC carries EXIF (an Exif item inside the ISOBMFF container)
+    and Pillow without pillow-heif cannot open HEIC at all, while
+    ffprobe does not surface its GPS. mmap keeps RAM flat; the
+    size cap keeps a huge video from being scanned end to end
+    (videos get GPS from the ffprobe tag below instead)."""
+    import mmap
+    try:
+        if local.stat().st_size > 256 * 1024**2:
+            return None
+        with open(local, "rb") as fh:
+            with mmap.mmap(fh.fileno(), 0,
+                           access=mmap.ACCESS_READ) as buf:
+                pos = 0
+                for _ in range(20):
+                    at = buf.find(b"Exif\x00\x00", pos)
+                    if at < 0:
+                        return None
+                    gps = _tiff_gps(buf, at + 6)
+                    if gps:
+                        return gps
+                    pos = at + 6
+    except Exception:
+        pass
+    return None
+
+
 def extract_gps(local: Path):
     """(lat, lon) from a local original, or None. Pillow EXIF GPS
     IFD first (JPEG/PNG/WebP/TIFF — no new dependency); when Pillow
     cannot even open the file (HEIC without pillow-heif, MOV/MP4
-    video), fall back to ffprobe's location tag (ISO 6709, the
+    video), fall back to the embedded-EXIF scan (HEIC) and then
+    ffprobe's location tag (ISO 6709, the
     com.apple.quicktime.location.ISO6709 form iPhones write).
     A file Pillow opens but has no GPS IFD truly has no location,
-    so no ffprobe subprocess is spent on it."""
+    so no scan/subprocess is spent on it."""
     pillow_opened = False
     try:
         from PIL import Image
@@ -201,6 +293,9 @@ def extract_gps(local: Path):
         pass
     if pillow_opened:
         return None
+    gps = _gps_from_embedded_exif(local)
+    if gps:
+        return gps
     try:
         probe = subprocess.run(
             ["ffprobe", "-v", "quiet", "-print_format", "json",
