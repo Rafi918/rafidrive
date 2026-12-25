@@ -36,7 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from rafidrive import (Drive, LocalBackend, MirrorWorker, TelegramBackend,
-                       Vault, decrypt_chunk, mirror_backend_from_secrets)
+                       Vault, decrypt_chunk, mirror_backend_from_secrets,
+                       mirror_disabled_status, session_auth_fingerprint)
 
 HOME = Path(os.environ.get("RAFIDRIVE_HOME", Path.home() / ".config/rafidrive"))
 PIN_HASH = os.environ.get("RAFIDRIVE_PIN_SHA256", "")
@@ -345,7 +346,10 @@ class State:
         try:
             mb = mirror_backend_from_secrets(self.vault)
             if mb is not None:
-                self.mirror = MirrorWorker(self.drive, mb, HOME)
+                self.mirror = MirrorWorker(
+                    self.drive, mb, HOME,
+                    session_fp=session_auth_fingerprint(
+                        self.vault.secrets.get("mirror_session")))
                 self.mirror.start()
         except Exception as e:
             print(f"mirror disabled: {type(e).__name__}", file=sys.stderr)
@@ -1509,7 +1513,7 @@ class Handler(BaseHTTPRequestHandler):
             "video": row[3], "file": row[4],
             "telegram": bool(STATE.vault.secrets.get("channel_id")),
             "mirror": STATE.mirror.status() if STATE.mirror
-            else {"enabled": False}})
+            else mirror_disabled_status(STATE.vault)})
 
     # ---------- file content
     def api_file(self, file_id: int, what: str, q=None,

@@ -1045,6 +1045,130 @@ class Drive:
 
 
 # ---------------------------------------------------------------- mirror
+# Session isolation (2026-12-25 incident): the first mirror setup copied
+# the tg-bridge's Telethon session file, so the mirror worker and the
+# bridge shared ONE MTProto auth key. Telegram killed that key with
+# AuthKeyDuplicatedError and the bridge died with it. The mirror must
+# therefore only ever run on a session created by its OWN fresh login
+# (mirror_setup.py --login qr|code), never on a copied session file.
+# Enforcement, in order:
+#   1. mirror_setup.py refuses --session files outright and only stores
+#      a session it just logged in, tagged mirror_session_origin=
+#      "independent-login" plus the auth-key fingerprint.
+#   2. mirror_backend_from_secrets() refuses to even connect when the
+#      origin tag is missing (legacy copied session), the fingerprint
+#      does not match, or the key equals the primary account's key.
+#   3. A fatal auth error (AuthKeyDuplicated & friends) stops the
+#      mirror FOREVER for that fingerprint, persisted in
+#      mirror-state.json; restarts do not retry it. Only a brand-new
+#      independent login (different fingerprint) clears the stop.
+
+MIRROR_SESSION_ORIGIN = "independent-login"
+
+FATAL_MIRROR_ERRORS = ("AuthKeyDuplicatedError", "AuthKeyUnregisteredError",
+                       "SessionRevokedError", "UserDeactivatedBanError",
+                       "PhoneNumberBannedError")
+_FATAL_MIRROR_MARKERS = ("AUTH_KEY_DUPLICATED", "AUTH_KEY_UNREGISTERED",
+                         "SESSION_REVOKED", "USER_DEACTIVATED_BAN",
+                         "PHONE_NUMBER_BANNED")
+
+
+def session_auth_fingerprint(string_session) -> str | None:
+    """SHA-256 of the MTProto auth key inside a Telethon StringSession,
+    or None if unparseable / no key. Pure parsing, no Telethon import:
+    format is version char + urlsafe-b64(dc, ip, port, 256-byte key),
+    so the key is always the last 256 decoded bytes. Two StringSessions
+    sharing an auth key fingerprint identically even across DC/IP."""
+    if not string_session or not isinstance(string_session, str):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(string_session[1:])
+    except Exception:
+        return None
+    if len(raw) not in (263, 275):  # IPv4 / IPv6 StringSession structs
+        return None
+    key = raw[-256:]
+    if not any(key):
+        return None
+    return hashlib.sha256(key).hexdigest()
+
+
+def is_fatal_mirror_error(exc: BaseException) -> bool:
+    """True for auth/session death that must stop the mirror forever
+    for this session. Walks the cause chain: Telethon errors can reach
+    us wrapped, and the RPC error name may only survive in the text."""
+    seen = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ in FATAL_MIRROR_ERRORS:
+            return True
+        text = str(cur).upper()
+        if any(m in text for m in _FATAL_MIRROR_MARKERS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def mirror_session_problem(secrets: dict) -> str | None:
+    """Why the stored mirror session must not be used, or None if it
+    is a vetted independent session. 'not_configured' = no mirror yet;
+    every other value means: do not connect, re-run mirror_setup.py
+    with a fresh login. Never returns secret material."""
+    if not secrets.get("mirror_session") or \
+            not secrets.get("mirror_channel_id"):
+        return "not_configured"
+    if secrets.get("mirror_session_origin") != MIRROR_SESSION_ORIGIN:
+        # Pre-2026-12-25 setups copied another client's session file
+        # (the bridge's). That key is dead or someone else's: refuse.
+        return "legacy_shared_session"
+    fp = session_auth_fingerprint(secrets["mirror_session"])
+    if fp is None:
+        return "bad_session"
+    stored = secrets.get("mirror_session_fp")
+    if stored and stored != fp:
+        return "fingerprint_mismatch"
+    if secrets.get("mirror_session_dead_fp") == fp:
+        return "session_dead"
+    primary_fp = session_auth_fingerprint(secrets.get("session"))
+    if primary_fp is not None and primary_fp == fp:
+        return "same_as_primary"
+    return None
+
+
+def _mirror_state_path(home: Path) -> Path:
+    return home / "mirror-state.json"
+
+
+def _read_mirror_state(home: Path) -> dict:
+    try:
+        return json.loads(_mirror_state_path(home).read_text())
+    except Exception:
+        return {}
+
+
+def _write_mirror_state(home: Path, state: dict) -> None:
+    path = _mirror_state_path(home)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def record_mirror_session_death(home: Path, session_fp: str | None,
+                                reason: str) -> None:
+    """Persist the permanent stop for one session fingerprint, so a
+    service restart never reconnects a duplicated/dead key."""
+    state = _read_mirror_state(home)
+    state.update({"stopped_forever": True, "stopped_fp": session_fp,
+                  "stopped_reason": reason,
+                  "last_error": reason[:200]})
+    try:
+        _write_mirror_state(home, state)
+    except OSError:
+        pass
+
+
 class MirrorWorker:
     """Second-copy worker, deliberately slow to protect the mirror
     account (Rafraf): one chunk at a time, long jittered gaps between
@@ -1055,9 +1179,12 @@ class MirrorWorker:
     Env: RAFIDRIVE_MIRROR_GAP (s, default 8), _JITTER (8),
     _DAILY_BYTES (default 6 GiB), _ENABLED (0 disables)."""
 
-    def __init__(self, drive: Drive, mirror_backend, home: Path):
+    def __init__(self, drive: Drive, mirror_backend, home: Path,
+                 session_fp: str | None = None):
         self.drive = drive
         self.backend = mirror_backend
+        self.home = home
+        self.session_fp = session_fp
         self.state_path = home / "mirror-state.json"
         self.gap = float(os.environ.get("RAFIDRIVE_MIRROR_GAP", "8"))
         self.jitter = float(os.environ.get("RAFIDRIVE_MIRROR_JITTER", "8"))
@@ -1065,11 +1192,23 @@ class MirrorWorker:
             "RAFIDRIVE_MIRROR_DAILY_BYTES", str(6 * 1024 ** 3)))
         self.state = {"pause_until": 0, "day": "", "bytes_today": 0,
                       "last_error": "", "copied_total": 0,
-                      "stopped_forever": False}
+                      "stopped_forever": False, "stopped_fp": None,
+                      "stopped_reason": ""}
         try:
             self.state.update(json.loads(self.state_path.read_text()))
         except Exception:
             pass
+        # A permanent stop binds to the session fingerprint that died.
+        # A fresh independent login has a different fingerprint and is
+        # the ONLY thing that clears it (legacy stops recorded before
+        # fingerprints existed clear the same way, because the backend
+        # factory only hands us a vetted independent session now).
+        if self.state.get("stopped_forever") and session_fp and \
+                self.state.get("stopped_fp") != session_fp:
+            self.state.update({"stopped_forever": False,
+                               "stopped_fp": None, "stopped_reason": "",
+                               "pause_until": 0, "last_error": ""})
+            self._save()
         self._stop = threading.Event()
 
     def _save(self):
@@ -1083,10 +1222,15 @@ class MirrorWorker:
         error (short backoff). Auth/session errors stop forever:
         retrying a duplicated/dead session only makes it worse."""
         name = type(exc).__name__
-        if name in ("AuthKeyDuplicatedError", "AuthKeyUnregisteredError",
-                    "SessionRevokedError", "UserDeactivatedBanError",
-                    "PhoneNumberBannedError"):
-            self.state["stopped_forever"] = True
+        if is_fatal_mirror_error(exc):
+            self.state.update({
+                "stopped_forever": True,
+                "stopped_fp": self.session_fp,
+                "stopped_reason": name})
+            try:
+                self._save()  # persist now, not after the next loop
+            except OSError:
+                pass
             return None
         if name in ("PeerFloodError", "FloodPremiumWaitError"):
             return 24 * 3600
@@ -1104,7 +1248,8 @@ class MirrorWorker:
                    "bytes_today": self.state["bytes_today"],
                    "daily_cap": self.daily_cap,
                    "last_error": self.state["last_error"],
-                   "stopped": bool(self.state["stopped_forever"])})
+                   "stopped": bool(self.state["stopped_forever"]),
+                   "stopped_reason": self.state.get("stopped_reason", "")})
         return st
 
     def run_forever(self):
@@ -1177,19 +1322,64 @@ def mirror_backend_from_secrets(vault: Vault):
     channel is the lowest-risk Telegram action; the real load is
     part uploads, so that is what stays capped."""
     s = vault.secrets
-    if not s.get("mirror_session") or not s.get("mirror_channel_id"):
-        return None
     if os.environ.get("RAFIDRIVE_MIRROR_ENABLED", "1") == "0":
+        return None
+    problem = mirror_session_problem(s)
+    if problem is not None:
+        if problem != "not_configured":
+            print(f"mirror disabled: {problem} — re-run mirror_setup.py "
+                  f"for a fresh independent login; refusing to connect "
+                  f"with the stored session", file=sys.stderr)
+        return None
+    fp = session_auth_fingerprint(s["mirror_session"])
+    state = _read_mirror_state(vault.home)
+    if state.get("stopped_forever") and state.get("stopped_fp") == fp:
+        # This exact key already died once; never reconnect it.
+        print("mirror disabled: session_dead "
+              f"({state.get('stopped_reason') or 'fatal auth error'}) — "
+              "re-run mirror_setup.py for a fresh independent login",
+              file=sys.stderr)
         return None
     override = {"session": s["mirror_session"],
                 "api_id": s.get("mirror_api_id") or s["api_id"],
                 "api_hash": s.get("mirror_api_hash") or s["api_hash"],
                 "channel_id": s["mirror_channel_id"]}
-    return TelegramBackend(
+    backend = TelegramBackend(
         vault, pace_seconds=10.0, pace_jitter=10.0,
         secrets_override=override, label="RafiDrive Second Copy",
         caps={"up_chunks": 1, "down_chunks": 1,
-              "up_parts": 8, "down_parts": 8}).connect()
+              "up_parts": 8, "down_parts": 8})
+    try:
+        return backend.connect()
+    except BaseException as e:
+        # TelegramBackend._connect raises SystemExit for an
+        # unauthorized session; that must disable the mirror, never
+        # take the gallery down, and never be retried on restart.
+        if isinstance(e, SystemExit) or is_fatal_mirror_error(e):
+            reason = "session_unauthorized" if isinstance(e, SystemExit) \
+                else type(e).__name__
+            record_mirror_session_death(vault.home, fp, reason)
+            print(f"mirror disabled: {reason} — session stopped "
+                  f"permanently; re-run mirror_setup.py for a fresh "
+                  f"independent login", file=sys.stderr)
+            return None
+        raise
+
+
+def mirror_disabled_status(vault: Vault) -> dict:
+    """Stats payload when no mirror worker is running: say WHY, so a
+    dead/shared session is visible instead of a bare enabled:false."""
+    if os.environ.get("RAFIDRIVE_MIRROR_ENABLED", "1") == "0":
+        return {"enabled": False, "reason": "disabled_by_env"}
+    problem = mirror_session_problem(vault.secrets)
+    if problem is not None:
+        return {"enabled": False, "reason": problem}
+    fp = session_auth_fingerprint(vault.secrets.get("mirror_session"))
+    state = _read_mirror_state(vault.home)
+    if state.get("stopped_forever") and state.get("stopped_fp") == fp:
+        return {"enabled": False, "reason": "session_dead",
+                "stopped_reason": state.get("stopped_reason", "")}
+    return {"enabled": False, "reason": "connect_failed"}
 
 # ---------------------------------------------------------------- cli
 def home_dir() -> Path:

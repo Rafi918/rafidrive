@@ -204,7 +204,12 @@ copying. Copying is deliberately gentle to protect that account: one
 chunk at a time, long jittered gaps between messages, a daily cap, and
 automatic long pauses on any Telegram restriction signal. Per-file
 state (`mirrored`) and totals in `/api/app/stats`; resumes by itself
-after restarts. One-time setup via `mirror_setup.py` on the host.
+after restarts. One-time setup via `mirror_setup.py` on the host, with
+a fresh login (QR or code) used by the mirror alone — copying another
+client's session file (e.g. a bridge's) is refused in code, because
+sharing one auth key gets both sessions killed with
+`AuthKeyDuplicatedError`. See
+[`docs/MIRROR_REACTIVATION.md`](docs/MIRROR_REACTIVATION.md).
 
 ## Honest limits
 
