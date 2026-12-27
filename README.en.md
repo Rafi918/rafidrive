@@ -26,15 +26,10 @@ sees encrypted chunks with random names: no content, no file names, no folders.
 
 ## Screenshots
 
-<p align="center">
-  <img src="docs/screenshots/01-gallery.png" width="260" alt="Gallery">
-  <img src="docs/screenshots/02-upload.png" width="260" alt="Background upload">
-  <img src="docs/screenshots/03-details.png" width="260" alt="Verified file details">
-</p>
-
-Marketing shots drawn programmatically with demo data only
+Marketing shots are drawn programmatically with demo data only
 ([`scripts/generate_screenshots.py`](scripts/generate_screenshots.py)) —
-no real photos or real file names, ever.
+no real photos or real file names, ever. The generated files are not
+checked into the repository; run the script locally to produce them.
 
 ## Contents
 
@@ -143,8 +138,10 @@ Tests (no Telegram, local backend):
 
 ```bash
 python3 test_rafidrive.py
-python3 test_app_upload.py
+python3 test_mirror.py
 python3 test_perf_server.py
+python3 test_gps_map.py
+python3 test_reliability.py
 ```
 
 ## Performance and previews
@@ -173,7 +170,11 @@ python3 test_perf_server.py
   default 8), `RAFIDRIVE_CACHE_GB` (20), `RAFIDRIVE_STREAM_WINDOW` (6),
   `RAFIDRIVE_PREFETCH_CHUNKS` (2),
   `RAFIDRIVE_TG_UP_PARTS`/`RAFIDRIVE_TG_DOWN_PARTS` (32/32 caps on
-  parallel Telegram part requests), `RAFIDRIVE_TG_DOC_TTL` (1800).
+  parallel Telegram part requests), `RAFIDRIVE_TG_DOC_TTL` (1800),
+  `RAFIDRIVE_STAGING_MAX_AGE` (seconds before an abandoned partial
+  upload is deleted, default 7 days; 0 disables cleanup),
+  `RAFIDRIVE_STAGING_MIN_FREE` (bytes that must remain free before
+  an upload chunk is accepted, default 256MiB).
 
 ## Web gallery
 

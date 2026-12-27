@@ -48,6 +48,37 @@ TELEGRAM_LIMIT = 1900 * 1024 * 1024        # stay safely under 2 GiB
 RETENTION_DAYS = 30
 
 
+def normalize_remote_path(remote_path: str) -> str:
+    """Normalize a vault path for a new CLI upload.
+
+    Vault paths are POSIX-style and relative. `.` segments and
+    redundant slashes are collapsed, leading slashes are stripped,
+    and any `..` that would escape the vault root is refused.
+    Existing stored paths are left untouched: get/rm/restore still
+    look up the exact path recorded in the index.
+    """
+    if not isinstance(remote_path, str):
+        raise SystemExit("مسار بعيد غير صالح")
+    raw = remote_path.replace("\\", "/").strip()
+    if not raw:
+        raise SystemExit("مسار بعيد غير صالح")
+    parts: list[str] = []
+    for part in raw.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                raise SystemExit(f"مسار بعيد غير آمن: {remote_path}")
+            parts.pop()
+            continue
+        if "\x00" in part:
+            raise SystemExit(f"مسار بعيد غير صالح: {remote_path}")
+        parts.append(part)
+    if not parts:
+        raise SystemExit(f"مسار بعيد غير صالح: {remote_path}")
+    return "/".join(parts)
+
+
 # ---------------------------------------------------------------- crypto
 def _argon2id(passphrase: str, salt: bytes) -> bytes:
     return hash_secret_raw(passphrase.encode(), salt, time_cost=3,
@@ -1495,7 +1526,7 @@ def main(argv=None):
     drive = open_drive(home, local=args.local)
     if args.cmd == "put":
         local = Path(args.file)
-        remote = args.remote or local.name
+        remote = normalize_remote_path(args.remote or local.name)
         r = drive.put(local, remote, verify=not args.fast)
         print(f"انرفع {r['path']} ({r['size']} بايت، {r['chunks']} قطعة، "
               f"جديد {r['uploaded']}، مكرر {r['reused']}) "
