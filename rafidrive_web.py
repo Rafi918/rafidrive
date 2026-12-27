@@ -65,6 +65,15 @@ VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
 MAX_UPLOAD_BYTES = 64 * 1024**3
 APP_CHUNK_SIZE = 8 * 1024 * 1024
 MAX_CHUNK_BYTES = 16 * 1024 * 1024
+# Abandoned resumable uploads keep a `.part` so the client can resume.
+# After this many seconds without a write they are deleted. 0 disables.
+STAGING_MAX_AGE = max(0.0, float(os.environ.get(
+    "RAFIDRIVE_STAGING_MAX_AGE", str(7 * 24 * 3600))))
+# Leave this many free bytes on the staging filesystem before accepting
+# another upload init, chunk, or oneshot body.
+STAGING_MIN_FREE = max(0, int(os.environ.get(
+    "RAFIDRIVE_STAGING_MIN_FREE", str(256 * 1024 * 1024))))
+UPLOAD_ID_RE = re.compile(r"[0-9a-f]{24}")
 # Staging meta/part updates serialise per upload (striped locks):
 # parallel chunk workers of one upload must not lose each other's
 # ranges, but unrelated uploads no longer queue behind one global
@@ -141,6 +150,130 @@ def received_ranges(meta: dict) -> list[list[int]]:
     if not ranges and size and covered_bytes(meta) >= size:
         return [[0, size]]  # legacy oneshot meta, fully received
     return ranges
+
+
+def staging_space_status(needed: int = 0, staging: Path | None = None) -> dict:
+    """Whether staging can accept `needed` more bytes plus the reserve."""
+    root = staging or STAGING
+    try:
+        free = int(shutil.disk_usage(root).free)
+    except OSError as e:
+        return {"ok": False, "error": "storage unavailable",
+                "detail": str(e)[:120]}
+    needed = max(0, int(needed or 0))
+    reserve = STAGING_MIN_FREE
+    if free < needed + reserve:
+        return {"ok": False, "error": "insufficient storage",
+                "free_bytes": free, "needed_bytes": needed,
+                "reserve_bytes": reserve}
+    return {"ok": True, "free_bytes": free}
+
+
+def _staging_job_active(meta: dict | None) -> bool:
+    """True while a queued/running job still needs this staged .part."""
+    if not meta or STATE is None:
+        return False
+    job_id = meta.get("job_id")
+    if not job_id:
+        return False
+    job = STATE.jobs.get(job_id) or {}
+    return job.get("state") not in (None, "done", "error")
+
+
+def cleanup_stale_staging(now: float | None = None,
+                          max_age: float | None = None,
+                          staging: Path | None = None) -> list[str]:
+    """Delete abandoned upload `.part` files older than max_age.
+
+    Age is the `.part` mtime, which chunk writes refresh, so an
+    in-progress resume is kept. Parts whose encrypt/verify job is
+    still running are kept even if the mtime is old. The matching
+    `.json` meta is removed with the part. Returns deleted upload ids.
+    """
+    root = staging or STAGING
+    age_limit = STAGING_MAX_AGE if max_age is None else float(max_age)
+    if age_limit <= 0:
+        return []
+    now = time.time() if now is None else float(now)
+    removed: list[str] = []
+    try:
+        parts = list(root.glob("*.part"))
+    except OSError:
+        return []
+    for part in parts:
+        upload_id = part.stem
+        if not UPLOAD_ID_RE.fullmatch(upload_id):
+            continue
+        try:
+            mtime = part.stat().st_mtime
+        except OSError:
+            continue
+        if now - mtime <= age_limit:
+            continue
+        meta = None
+        meta_p = root / f"{upload_id}.json"
+        if meta_p.exists():
+            try:
+                meta = json.loads(meta_p.read_text())
+            except Exception:
+                meta = None
+        if _staging_job_active(meta):
+            continue
+        with staging_lock(upload_id):
+            try:
+                if not part.exists():
+                    continue
+                if now - part.stat().st_mtime <= age_limit:
+                    continue
+            except OSError:
+                continue
+            part.unlink(missing_ok=True)
+            meta_p.unlink(missing_ok=True)
+            removed.append(upload_id)
+    return removed
+
+
+def sanitize_zip_entry_name(stored_path: str) -> str:
+    """Return a zip-slip-safe relative entry name for a stored path.
+
+    Stored vault paths are written into shared folder zips. `..`,
+    leading slashes, backslashes, and empty names are rewritten so
+    extraction cannot escape the destination directory. Colliding
+    names are uniquified by the caller.
+    """
+    raw = (stored_path or "").replace("\\", "/").replace("\x00", "")
+    parts: list[str] = []
+    escaped = False
+    for part in raw.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            else:
+                escaped = True
+            continue
+        parts.append(part)
+    if not escaped and parts:
+        return "/".join(parts)
+    leaf = Path(raw).name.replace("\x00", "")
+    if leaf and leaf not in (".", ".."):
+        return leaf
+    return "unnamed"
+
+
+def unique_zip_entry_name(stored_path: str, used: set[str]) -> str:
+    """Sanitize `stored_path` and avoid collisions inside one zip."""
+    name = sanitize_zip_entry_name(stored_path)
+    if name not in used:
+        used.add(name)
+        return name
+    i = 2
+    while f"{name}__{i}" in used:
+        i += 1
+    candidate = f"{name}__{i}"
+    used.add(candidate)
+    return candidate
 
 
 def kind_of(path: str) -> str:
@@ -1780,6 +1913,10 @@ class Handler(BaseHTTPRequestHandler):
         if n < 0 or n > 2 * 1024**3:
             self.close_connection = True
             return self.send_json(413, {"error": "bad size"})
+        space = staging_space_status(n)
+        if not space["ok"]:
+            self.close_connection = True
+            return self.send_json(507, space)
         upload_id = secrets.token_hex(12)
         part = STAGING / f"{upload_id}.part"
         remaining = n
@@ -1819,7 +1956,7 @@ class Handler(BaseHTTPRequestHandler):
         """Staging meta dict or None — bad id, unknown, or corrupt.
         Meta outlives the .part as a tombstone after verification,
         so a repeated complete/status still resolves."""
-        if not re.fullmatch(r"[0-9a-f]{24}", upload_id or ""):
+        if not UPLOAD_ID_RE.fullmatch(upload_id or ""):
             return None
         meta_p = STAGING / f"{upload_id}.json"
         if not meta_p.exists():
@@ -1854,6 +1991,10 @@ class Handler(BaseHTTPRequestHandler):
         size = int(raw)
         if size < 0 or size > MAX_UPLOAD_BYTES:
             self.send_json(413, {"error": "too large"})
+            return None
+        space = staging_space_status(size)
+        if not space["ok"]:
+            self.send_json(507, space)
             return None
         return name, folder, size
 
@@ -1910,7 +2051,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
             return self.send_json(code, obj)
 
-        if not re.fullmatch(r"[0-9a-f]{24}", upload_id):
+        if not UPLOAD_ID_RE.fullmatch(upload_id):
             return reject(400, {"error": "bad id"})
         if offset < 0 or n < 0 or n > MAX_CHUNK_BYTES:
             return reject(413, {"error": "bad chunk"})
@@ -1921,6 +2062,9 @@ class Handler(BaseHTTPRequestHandler):
             return reject(404, {"error": "unknown upload"})
         if offset > size or offset + n > size:
             return reject(400, {"error": "out of range", "size": size})
+        space = staging_space_status(n)
+        if not space["ok"]:
+            return reject(507, space)
         data = self.rfile.read(n) if n else b""
         if len(data) < n:
             return reject(400, {"error": "incomplete chunk"})
@@ -1960,7 +2104,7 @@ class Handler(BaseHTTPRequestHandler):
         """Shared completion: full coverage with no gaps, then the
         usual encrypt/verify job. Idempotent — a repeat call returns
         the same job instead of uploading a second version."""
-        if not re.fullmatch(r"[0-9a-f]{24}", upload_id or ""):
+        if not UPLOAD_ID_RE.fullmatch(upload_id or ""):
             return self.send_json(400, {"error": "bad id"})
         with staging_lock(upload_id):
             loaded = self._load_upload(upload_id)
@@ -2220,8 +2364,10 @@ class Handler(BaseHTTPRequestHandler):
         tmp = STAGING / f"share-{secrets.token_hex(8)}.zip"
         try:
             with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as zf:
+                used_names: set[str] = set()
                 for r, chunks in plan:
-                    with zf.open(r["path"], "w", force_zip64=True) as out:
+                    entry = unique_zip_entry_name(r["path"], used_names)
+                    with zf.open(entry, "w", force_zip64=True) as out:
                         for c in chunks:
                             src = STATE.chunk_path(c["plain_sha"],
                                                    c["plain_size"])
@@ -2455,6 +2601,17 @@ def main():
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
+    cleanup_stale_staging()
+    if STAGING_MAX_AGE > 0:
+        def _staging_cleanup_loop():
+            interval = max(60.0, min(3600.0, STAGING_MAX_AGE / 4))
+            while True:
+                time.sleep(interval)
+                try:
+                    cleanup_stale_staging()
+                except Exception as e:
+                    print(f"staging cleanup: {e}", file=sys.stderr)
+        threading.Thread(target=_staging_cleanup_loop, daemon=True).start()
     threading.Thread(target=resume_staging, daemon=True).start()
     if os.environ.get("RAFIDRIVE_BACKFILL_PREVIEWS"):
         threading.Thread(target=STATE.backfill_previews,

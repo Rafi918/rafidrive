@@ -26,15 +26,10 @@
 
 ## لقطات
 
-<p align="center">
-  <img src="docs/screenshots/01-gallery.png" width="260" alt="المعرض">
-  <img src="docs/screenshots/02-upload.png" width="260" alt="الرفع بالخلفية">
-  <img src="docs/screenshots/03-details.png" width="260" alt="تفاصيل ملف موثّق">
-</p>
-
-لقطات تسويقية مرسومة برمجياً ببيانات تجريبية فقط
+لقطات تسويقية تُرسم برمجياً ببيانات تجريبية فقط
 ([`scripts/generate_screenshots.py`](scripts/generate_screenshots.py)) —
-لا صور حقيقية ولا أسماء ملفات حقيقية فيها أبداً.
+لا صور حقيقية ولا أسماء ملفات حقيقية فيها أبداً. الملفات الناتجة
+غير مضمّنة في المستودع؛ شغّل السكربت محلياً لتوليدها.
 
 ## المحتويات
 
@@ -139,8 +134,10 @@ python3 rafidrive.py status                      # حالة الخزنة
 
 ```bash
 python3 test_rafidrive.py
-python3 test_app_upload.py
+python3 test_mirror.py
 python3 test_perf_server.py
+python3 test_gps_map.py
+python3 test_reliability.py
 ```
 
 ## الأداء والمعاينات
@@ -167,7 +164,10 @@ python3 test_perf_server.py
   افتراضي 8)، `RAFIDRIVE_CACHE_GB` (20)، `RAFIDRIVE_STREAM_WINDOW`
   (6)، `RAFIDRIVE_PREFETCH_CHUNKS` (2)،
   `RAFIDRIVE_TG_UP_PARTS`/`RAFIDRIVE_TG_DOWN_PARTS` (32/32 سقف
-  طلبات أجزاء تيليجرام المتوازية)، `RAFIDRIVE_TG_DOC_TTL` (1800).
+  طلبات أجزاء تيليجرام المتوازية)، `RAFIDRIVE_TG_DOC_TTL` (1800)،
+  `RAFIDRIVE_STAGING_MAX_AGE` (ثوانٍ قبل حذف رفع جزئي مهجور، افتراضي
+  7 أيام؛ 0 يعطّل التنظيف)، `RAFIDRIVE_STAGING_MIN_FREE` (بايت يجب
+  أن تبقى حرة قبل قبول قطعة رفع، افتراضي 256MiB).
 
 ## معرض الويب
 

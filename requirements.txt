@@ -2,3 +2,4 @@ telethon
 cryptography
 argon2-cffi
 segno
+pillow
